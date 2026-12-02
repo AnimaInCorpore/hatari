@@ -6548,7 +6548,11 @@ static void m68k_run_mmu040 (void)
 				cpu_cycles = (*cpufunctbl[regs.opcode])(regs.opcode);
 				cpu_cycles = adjust_cycles(cpu_cycles);
 				regs.instruction_cnt++;
-				regs.ce020extracycles++;
+
+				// Hack not needed anymore if 68020
+				if (currprefs.cpu_model != 68020 || currprefs.m68k_speed < 0) {
+					regs.ce020extracycles++;
+				}
 
 #ifdef WINUAE_FOR_HATARI
 				M68000_AddCycles(cpu_cycles * 2 / CYCLE_UNIT);
@@ -9133,12 +9137,7 @@ void hardware_exception2(uaecptr addr, uae_u32 v, bool read, bool ins, int size)
 	if (currprefs.cpu_model <= 68010 && currprefs.cpu_compatible && HARDWARE_BUS_ERROR_EMULATION) {
 		hardware_bus_error = 1;
 	} else if (currprefs.mmu_model) {
-		if (currprefs.mmu_model == 68030) {
-			 mmu030_hardware_bus_error(addr, v, read, ins, size);
-		} else {
-			mmu_hardware_bus_error(addr, v, read, ins, size);
-		}
-		return;
+		hardware_bus_error = 1;
 	} else {
 		int fc = (regs.s ? 4 : 0) | (ins ? 2 : 1);
 		if (ismoves_nommu) {
