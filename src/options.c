@@ -118,6 +118,7 @@ typedef enum {
 	OPT_ASPECT,
 	OPT_VIDEL_BORDER_PAD,
 	OPT_VIDEL_HDB_PIXELS,
+	OPT_VIDEL_RASTER,
 	OPT_PIXEL_ASPECT,
 	OPT_CRT,
 	OPT_CRT_SHADER,
@@ -344,6 +345,8 @@ static const opt_t HatariOptions[] = {
 	  "<int>", "Videl: pad the picture with n border pixels each side, fixed frame (0=off)" },
 	{ OPT_VIDEL_HDB_PIXELS, NULL, "--videl-hdb-pixels",
 	  "<bool>", "Videl: HDB/HDE units are pixels not cycles (odd-pixel HDB scroll)" },
+	{ OPT_VIDEL_RASTER, NULL, "--videl-raster",
+	  "<bool>", "Videl RGB/TV: latch counter, scroll, offset and palette per line; Timer B counts the Videl's lines (default=on)" },
 	{ OPT_PIXEL_ASPECT, NULL, "--pixel-aspect",
 	  "<x>", "Non-square pixel aspect ratio, pixel width/height (1.0=square)" },
 	{ OPT_CRT, NULL, "--crt",
@@ -1494,6 +1497,11 @@ bool Opt_ParseParameters(int argc, const char * const argv[], int *exitval)
 		case OPT_VIDEL_HDB_PIXELS:
 			ok = Opt_Bool(arg, OPT_VIDEL_HDB_PIXELS,
 				      &ConfigureParams.Screen.bVidelHdbPixels);
+			break;
+
+		case OPT_VIDEL_RASTER:
+			ok = Opt_Bool(arg, OPT_VIDEL_RASTER,
+				      &ConfigureParams.Screen.bVidelRaster);
 			break;
 
 		case OPT_PIXEL_ASPECT:

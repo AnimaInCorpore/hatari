@@ -343,6 +343,7 @@ typedef struct
   int nFrameSkips;
   int nVidelBorderPad;
   bool bVidelHdbPixels;
+  bool bVidelRaster;
   bool bCrtFilter;
   CRTSHADER nCrtShader;
 } CNF_SCREEN;

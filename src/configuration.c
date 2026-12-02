@@ -101,6 +101,7 @@ static const struct Config_Tag configs_Screen[] =
 	{ "nMaxHeight", Int_Tag, &ConfigureParams.Screen.nMaxHeight },
 	{ "nVidelBorderPad", Int_Tag, &ConfigureParams.Screen.nVidelBorderPad },
 	{ "bVidelHdbPixels", Bool_Tag, &ConfigureParams.Screen.bVidelHdbPixels },
+	{ "bVidelRaster", Bool_Tag, &ConfigureParams.Screen.bVidelRaster },
 	{ "bCrtFilter", Bool_Tag, &ConfigureParams.Screen.bCrtFilter },
 	{ "nCrtShader", Int_Tag, &ConfigureParams.Screen.nCrtShader },
 	{ "nZoomFactor", Float_Tag, &ConfigureParams.Screen.nZoomFactor },
@@ -777,6 +778,7 @@ void Configuration_SetDefault(void)
 	ConfigureParams.Screen.bAllowOverscan = true;
 	ConfigureParams.Screen.nVidelBorderPad = 0;
 	ConfigureParams.Screen.bVidelHdbPixels = false;
+	ConfigureParams.Screen.bVidelRaster = true;
 	ConfigureParams.Screen.bCrtFilter = true;
 	ConfigureParams.Screen.nCrtShader = CRT_SHADER_HYLLIAN;
 	ConfigureParams.Screen.nSpec512Threshold = 1;

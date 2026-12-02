@@ -77,6 +77,39 @@ static int TTLinePaletteHeight;
 /* Palette used by the conversion loops for the line being rendered */
 static const uint32_t *ConvGen_Palette = palette.native;
 
+/*
+ * Falcon per-line sources (--videl-raster).  videl.c latches the Videl's
+ * video counter and fine scroll at the start of each displayed line, so a
+ * counter, scroll or line offset write in the middle of a frame (a raster
+ * split) moves the lines after it.  NULL: lines follow on from the base.
+ */
+static const uint32_t *LineSrcAddr;
+static const uint8_t *LineSrcHScroll;
+static int LineSrcCount;
+
+void ConvGen_SetLineSources(const uint32_t *addr, const uint8_t *hscroll, int count)
+{
+	LineSrcAddr = addr;
+	LineSrcHScroll = hscroll;
+	LineSrcCount = addr ? count : 0;
+}
+
+/* Source of line h from the table: *fvram, *hscroll and *lineEnd replaced */
+static inline bool ConvGen_LineSource(int h, int linebytes, uint16_t **fvram,
+                                      int *hscroll, uint32_t *lineEnd)
+{
+	uint32_t addr;
+
+	if (!LineSrcAddr || h < 0 || h >= LineSrcCount)
+		return false;
+	addr = LineSrcAddr[h];
+	*fvram = (uint16_t *)&STRam[addr < STRamEnd ? addr : 0];
+	if (hscroll)
+		*hscroll = LineSrcHScroll[h];
+	*lineEnd = addr + linebytes;
+	return true;
+}
+
 void ConvGen_SetPaletteColor(uint8_t idx, uint8_t red, uint8_t green, uint8_t blue)
 {
 	// set the standard RGB palette settings
@@ -171,6 +204,20 @@ void ConvGen_TTSetLinePalette(int line, const uint16_t *colors, int count, bool 
 	TTLinePaletteValid[line] = 1;
 }
 
+/**
+ * Store the host palette for one Falcon source line (already mapped with
+ * Screen_MapRGB by videl.c).  Uses the TT's per-line tables.
+ */
+void ConvGen_SetLinePaletteNative(int line, const uint32_t *native, int count)
+{
+	if (!TTLinePalette || line < 0 || line >= TTLinePaletteHeight)
+		return;
+	if (count > CONVGEN_TT_COLORS)
+		count = CONVGEN_TT_COLORS;
+	memcpy(TTLinePalette + line * CONVGEN_TT_COLORS, native, count * sizeof(uint32_t));
+	TTLinePaletteValid[line] = 1;
+}
+
 void ConvGen_RemapPalette(void)
 {
 	int i;
@@ -202,7 +249,7 @@ static void ConvGen_memset_uint32(uint32_t *addr, uint32_t color, int count)
  */
 static inline const uint32_t *ConvGen_GetLinePalette(int line, const uint32_t *prev)
 {
-	if (Config_IsMachineTT() && TTLinePalette && TTLinePaletteValid
+	if ((Config_IsMachineTT() || Config_IsMachineFalcon()) && TTLinePalette && TTLinePaletteValid
 	    && line >= 0 && line < TTLinePaletteHeight && TTLinePaletteValid[line])
 		return TTLinePalette + line * CONVGEN_TT_COLORS;
 	return prev;
@@ -375,13 +422,20 @@ static void ConvGen_BitplaneTo32bppNoZoom(uint16_t *fvram_line,
 	for (h = 0; h < vh; h++)
 	{
 		uint32_t *hvram_column = hvram_line;
+		uint16_t *src = fvram_line;
+		int hscroll = hscrolloffset;
+		uint32_t lineEnd = nLineEndAddr;
 
 		linepal = ConvGen_GetLinePalette(h, linepal);
 		ConvGen_Palette = linepal;
 
-		if (nLineEndAddr > STRamEnd)
+		ConvGen_LineSource(h, vw * vbpp / 8 + 2 * vbpp, &src, &hscroll, &lineEnd);
+
+		if (lineEnd > STRamEnd)
 		{
 			ConvGen_memset_uint32(hvram_line, linepal[0], pitch);
+			nLineEndAddr += nextline * 2;
+			fvram_line += nextline;
 			hvram_line += pitch;
 			continue;
 		}
@@ -392,8 +446,8 @@ static void ConvGen_BitplaneTo32bppNoZoom(uint16_t *fvram_line,
 		ConvGen_memset_uint32(hvram_column, linepal[0], leftBorder);
 		hvram_column += leftBorder;
 
-		hvram_column = ConvGen_BitplaneLineTo32bpp(fvram_line, hvram_column,
-		                                              vw, vbpp, hscrolloffset);
+		hvram_column = ConvGen_BitplaneLineTo32bpp(src, hvram_column,
+		                                              vw, vbpp, hscroll);
 
 		/* Right border */
 		ConvGen_memset_uint32(hvram_column, linepal[0], rightBorder);
@@ -435,10 +489,15 @@ static void ConvGen_HiColorTo32bppNoZoom(uint16_t *fvram_line,
 	{
 		uint16_t *fvram_column = fvram_line;
 		uint32_t *hvram_column = hvram_line;
+		uint32_t lineEnd = nLineEndAddr;
 
-		if (nLineEndAddr > STRamEnd)
+		ConvGen_LineSource(h, vw * 2, &fvram_column, NULL, &lineEnd);
+
+		if (lineEnd > STRamEnd)
 		{
 			ConvGen_memset_uint32(hvram_line, palette.native[0], pitch);
+			nLineEndAddr += nextline * 2;
+			fvram_line += nextline;
 			hvram_line += pitch;
 			continue;
 		}
@@ -589,8 +648,12 @@ static void ConvGen_BitplaneTo32bppZoomed(uint16_t *fvram,
 	for (h = 0; h < scrheight; h++)
 	{
 		int srcline = screen_zoom.zoomytable[h];
+		int hscroll = hscrolloffset;
+		uint32_t lineEnd = nLineEndAddr;
 
 		fvram_line = fvram + (screen_zoom.zoomytable[scrIdx] * nextline);
+		ConvGen_LineSource(screen_zoom.zoomytable[scrIdx], vw * vbpp / 8 + 2 * vbpp,
+		                   &fvram_line, &hscroll, &lineEnd);
 		scrIdx ++;
 		nSampleHoldIdx = 0;
 		linepal = ConvGen_GetLinePalette(srcline, linepal);
@@ -601,14 +664,14 @@ static void ConvGen_BitplaneTo32bppZoomed(uint16_t *fvram,
 		{
 			memcpy(hvram_line, hvram_line - pitch, scrwidth * sizeof(uint32_t));
 		}
-		else if (nLineEndAddr > STRamEnd)
+		else if (lineEnd > STRamEnd)
 		{
 			ConvGen_memset_uint32(hvram_line, linepal[0], pitch);
 		}
 		else
 		{
 			ConvGen_BitplaneLineTo32bpp(fvram_line, p2cline,
-			                            vw, vbpp, hscrolloffset);
+			                            vw, vbpp, hscroll);
 
 			hvram_column = hvram_line;
 			/* Display the Left border */
@@ -670,8 +733,10 @@ static void ConvGen_HiColorTo32bppZoomed(uint16_t *fvram,
 	for (h = 0; h < scrheight; h++)
 	{
 		uint16_t *fvram_column;
+		uint32_t lineEnd = nLineEndAddr;
 
 		fvram_line = fvram + (screen_zoom.zoomytable[scrIdx] * nextline);
+		ConvGen_LineSource(screen_zoom.zoomytable[scrIdx], vw * 2, &fvram_line, NULL, &lineEnd);
 		scrIdx ++;
 		fvram_column = fvram_line;
 
@@ -680,7 +745,7 @@ static void ConvGen_HiColorTo32bppZoomed(uint16_t *fvram,
 		{
 			memcpy(hvram_line, hvram_line - pitch, scrwidth * sizeof(uint32_t));
 		}
-		else if (nLineEndAddr > STRamEnd)
+		else if (lineEnd > STRamEnd)
 		{
 			ConvGen_memset_uint32(hvram_line, palette.native[0], pitch);
 		}

@@ -19,6 +19,7 @@ extern void VIDEL_UpdateColors(void);
 extern void VIDEL_RestartVideoCounter(void);
 extern void VIDEL_VideoRasterHBL(void);
 extern void VIDEL_UpdateBusDemand(void);
+extern int VIDEL_RasterIsDisplayLine(int hbl);
 
 extern int VIDEL_Get_VFreq(void);
 extern int VIDEL_GetCrtScansPerLine(void);

@@ -17,6 +17,12 @@ void ConvGen_MemorySnapShot_Capture(bool bSave);
 void ConvGen_TTBeginFrame(int height);
 void ConvGen_TTSetLinePalette(int line, const uint16_t *colors, int count, bool hypermono);
 
+/* Falcon per-line Videl state (videl.c, --videl-raster): the host palette of a
+ * source line (same tables as the TT's), and each line's source address and
+ * fine scroll.  addr == NULL: every line follows on from the frame's base. */
+void ConvGen_SetLinePaletteNative(int line, const uint32_t *native, int count);
+void ConvGen_SetLineSources(const uint32_t *addr, const uint8_t *hscroll, int count);
+
 void ConvGen_Convert(uint32_t vaddr, void *fvram, int vw, int vh,
                      int vbpp, int nextline, int hscroll,
                      int leftBorderSize, int rightBorderSize,

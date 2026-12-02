@@ -3616,6 +3616,7 @@ static void Video_StartHBL(void)
 void Video_InterruptHandler_EndLine(void)
 {
 	int FrameCycles, HblCounterVideo, LineCycles;
+	int DisplayLine;
 	int PendingCycles = -INT_CONVERT_FROM_INTERNAL ( PendingInterruptCount , INT_CPU_CYCLE );
 
 #ifdef OLD_GET_POS_FORCE_INC
@@ -3667,7 +3668,12 @@ if ( CycInt_From_Opcode )		/* TEMP : to update CYCLES_COUNTER_VIDEO during an op
 	}
 
 	/* Timer B occurs at END of first visible screen line in Event Count mode */
-	if ( ( nHBL >= nStartHBL ) && ( nHBL < nEndHBL + BlankLines ) && ( ( VerticalOverscan & V_OVERSCAN_NO_DE ) == 0 ) )
+	/* (Falcon, --videl-raster: at the end of each of the Videl's display lines, VDB..VDE) */
+	if ( Config_IsMachineFalcon() && ( ( DisplayLine = VIDEL_RasterIsDisplayLine ( nHBL ) ) >= 0 ) )
+		;
+	else
+		DisplayLine = ( nHBL >= nStartHBL ) && ( nHBL < nEndHBL + BlankLines ) && ( ( VerticalOverscan & V_OVERSCAN_NO_DE ) == 0 );
+	if ( DisplayLine )
 	{
 		/* Handle Timer B when using Event Count mode */
 		/* We must ensure that the write to fffa1b to activate timer B was */
