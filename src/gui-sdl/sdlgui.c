@@ -1217,6 +1217,9 @@ int SDLGui_DoDialogExt(SGOBJ *dlg, bool (*isEventOut)(SDL_EventType), SDL_Event 
 		return SDLGUI_ERROR;
 	}
 
+	/* Shown without the CRT shader while open, to stay legible. */
+	Screen_DialogOpened();
+
 	dlgrect.x = dlg[0].x * sdlgui_fontwidth;
 	dlgrect.y = dlg[0].y * sdlgui_fontheight;
 	dlgrect.w = dlg[0].w * sdlgui_fontwidth;
@@ -1573,6 +1576,8 @@ int SDLGui_DoDialogExt(SGOBJ *dlg, bool (*isEventOut)(SDL_EventType), SDL_Event 
 
 	if (joy)
 		SDL_JoystickClose(joy);
+
+	Screen_DialogClosed();
 
 	Dprintf(("EXIT - ret: %d\n", retbutton));
 	return retbutton;

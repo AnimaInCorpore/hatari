@@ -333,6 +333,19 @@ void GuiEvent_EventHandler(void)
 			break;
 #endif
 
+#if ENABLE_SDL3
+		 case SDL_EVENT_RENDER_TARGETS_RESET:
+		 case SDL_EVENT_RENDER_DEVICE_RESET:
+#else
+		 case SDL_RENDER_TARGETS_RESET:
+		 case SDL_RENDER_DEVICE_RESET:
+#endif
+			/* Textures lost their contents: draw all of it again. */
+			Screen_RendererReset();
+			Screen_UpdateRect(sdlscrn, 0, 0, 0, 0);
+			bContinueProcessing = true;
+			break;
+
 		 default:
 			/* don't let unknown events delay event processing */
 			bContinueProcessing = true;

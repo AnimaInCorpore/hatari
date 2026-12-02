@@ -40,5 +40,8 @@ void Screen_SetTitle(const char *title);
 void Screen_MinimizeWindow(void);
 uint32_t Screen_GetMouseState(int *mx, int *my);
 bool Screen_ShowCursor(bool show);
+void Screen_DialogOpened(void);
+void Screen_DialogClosed(void);
+void Screen_RendererReset(void);
 
 #endif  /* ifndef HATARI_SCREEN_H */

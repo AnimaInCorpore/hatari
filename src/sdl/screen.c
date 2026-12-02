@@ -72,6 +72,15 @@ static int desktop_width, desktop_height;
 static int sdlCrtWidth, sdlCrtHeight;
 /* The shader sdlTexture and sdlCrtPixels were set up for, or -1 for none. */
 static int sdlCrtShader = -1;
+/* sdlCrtPixels and sdlTexture hold the shader's last output (the shaders
+ * then redraw and upload only the rows whose video lines changed). */
+static bool sdlCrtShaded;
+/* The status bar as last scaled into sdlCrtPixels, to skip unchanged ones. */
+static uint32_t *sdlCrtStatusSeen;
+static size_t sdlCrtStatusSize;
+static bool sdlCrtStatusValid;
+/* Open GUI dialogs: they are shown without the shader, legible. */
+static int nOpenDialogs;
 
 /* The CRT shaders model the 15 kHz RGB/TV picture only; VGA and mono
  * monitors are shown without them. */
@@ -93,6 +102,142 @@ static CRTSHADER Screen_GetCrtShader(void)
 }
 
 
+/* The shaders' output no longer is in sdlCrtPixels and sdlTexture. */
+static void Screen_CrtInvalidate(void)
+{
+	sdlCrtShaded = false;
+	sdlCrtStatusValid = false;
+}
+
+void Screen_DialogOpened(void)
+{
+	++nOpenDialogs;
+}
+
+void Screen_DialogClosed(void)
+{
+	if (nOpenDialogs > 0)
+		--nOpenDialogs;
+}
+
+/* The renderer lost its textures' contents (SDL render reset events). */
+void Screen_RendererReset(void)
+{
+	Screen_CrtInvalidate();
+}
+
+/* Nearest-neighbour scaling of screen rows [src_top, src_bottom) to CRT
+ * buffer rows [top, bottom). */
+static void Screen_CrtScaleRows(SDL_Surface *screen, int src_top, int src_bottom,
+                                int top, int bottom)
+{
+	const int step = (int)(((int64_t)screen->w << 16) / sdlCrtWidth);
+	int row;
+
+	for (row = top; row < bottom; ++row) {
+		const int source_row = src_top +
+			(int)((int64_t)(row - top) * (src_bottom - src_top) / (bottom - top));
+		const uint32_t *source = (const uint32_t *)
+			((const unsigned char *)screen->pixels +
+			 (size_t)source_row * screen->pitch);
+		uint32_t *target = sdlCrtPixels + (size_t)row * sdlCrtWidth;
+		int column, pos = 0;
+
+		for (column = 0; column < sdlCrtWidth; ++column, pos += step)
+			target[column] = source[pos >> 16];
+	}
+}
+
+static void Screen_CrtUploadRows(int top, int bottom)
+{
+	SDL_Rect rect = { 0, top, sdlCrtWidth, bottom - top };
+
+	if (bottom > top)
+		SDL_UpdateTexture(sdlTexture, &rect, sdlCrtPixels + (size_t)top * sdlCrtWidth,
+		                  sdlCrtWidth * (int)sizeof(uint32_t));
+}
+
+/* Whether the status bar rows of screen differ from the ones last scaled;
+ * remembers them. */
+static bool Screen_CrtStatusChanged(SDL_Surface *screen, int top)
+{
+	const size_t row_size = (size_t)screen->w * sizeof(uint32_t);
+	const size_t size = row_size * (screen->h - top);
+	bool changed = !sdlCrtStatusValid;
+	int row;
+
+	if (size != sdlCrtStatusSize) {
+		uint32_t *seen = realloc(sdlCrtStatusSeen, size);
+		if (!seen)
+			return true;
+		sdlCrtStatusSeen = seen;
+		sdlCrtStatusSize = size;
+		changed = true;
+	}
+	for (row = top; row < screen->h; ++row) {
+		const void *source = (const unsigned char *)screen->pixels +
+		                     (size_t)row * screen->pitch;
+		void *seen = (unsigned char *)sdlCrtStatusSeen + (size_t)(row - top) * row_size;
+
+		if (changed || memcmp(seen, source, row_size)) {
+			memcpy(seen, source, row_size);
+			changed = true;
+		}
+	}
+	sdlCrtStatusValid = true;
+	return changed;
+}
+
+/* Runs the CRT shader on screen into sdlCrtPixels and uploads what changed. */
+static void Screen_CrtUpdate(SDL_Surface *screen)
+{
+	const int display_height = screen->h - Statusbar_GetHeight();
+	const int status_height = screen->h - display_height;
+	int crt_display_height = sdlCrtHeight;
+	int first_row, last_row, drawn;
+	/* How the monitor shows a line of the current mode; the ST and STE
+	 * always draw one scanline per line. */
+	const int scans = ConfigureParams.System.nMachineType == MACHINE_FALCON
+		? VIDEL_GetCrtScansPerLine() : 1;
+
+	if (nOpenDialogs > 0) {
+		/* Dialogs are drawn over the picture: show all of it plainly
+		 * scaled, and shade it again once they are closed. */
+		Screen_CrtScaleRows(screen, 0, screen->h, 0, sdlCrtHeight);
+		Screen_CrtUploadRows(0, sdlCrtHeight);
+		Screen_CrtInvalidate();
+		return;
+	}
+
+	if (!sdlCrtShaded) {
+		CRT_Hyllian_Invalidate();
+		CRT_EasyMode_Invalidate();
+		sdlCrtShaded = true;
+	}
+	if (status_height > 0)
+		crt_display_height -= status_height * sdlCrtHeight / screen->h;
+
+	if (sdlCrtShader == CRT_SHADER_HYLLIAN)
+		drawn = CRT_Hyllian_Process(sdlCrtPixels, sdlCrtWidth, crt_display_height,
+		                            screen->pixels, screen->w, display_height,
+		                            screen->pitch, nScreenZoomX, nScreenZoomY,
+		                            scans, &first_row, &last_row);
+	else
+		drawn = CRT_EasyMode_Process(sdlCrtPixels, sdlCrtWidth, crt_display_height,
+		                             screen->pixels, screen->w, display_height,
+		                             screen->pitch, nScreenZoomX, nScreenZoomY,
+		                             scans, &first_row, &last_row);
+	if (drawn)
+		Screen_CrtUploadRows(first_row, last_row + 1);
+
+	if (status_height > 0 && crt_display_height < sdlCrtHeight &&
+	    Screen_CrtStatusChanged(screen, display_height)) {
+		Screen_CrtScaleRows(screen, display_height, screen->h,
+		                    crt_display_height, sdlCrtHeight);
+		Screen_CrtUploadRows(crt_display_height, sdlCrtHeight);
+	}
+}
+
 void Screen_UpdateRects(SDL_Surface *screen, int numrects, SDL_Rect *rects)
 {
 	if (bUseSdlRenderer)
@@ -105,45 +250,10 @@ void Screen_UpdateRects(SDL_Surface *screen, int numrects, SDL_Rect *rects)
 			Screen_SetTextureScale(screen->w, screen->h, win_width, win_height, true);
 		}
 
-		if (sdlCrtShader >= 0 && sdlCrtPixels) {
-			int display_height = screen->h - Statusbar_GetHeight();
-			int row;
-			int crt_display_height = sdlCrtHeight;
-			int status_height = screen->h - display_height;
-			/* How the monitor shows a line of the current mode; the ST
-			 * and STE always draw one scanline per line. */
-			int scans = ConfigureParams.System.nMachineType == MACHINE_FALCON
-				? VIDEL_GetCrtScansPerLine() : 1;
-			if (status_height > 0)
-				crt_display_height -= status_height * sdlCrtHeight / screen->h;
-			if (sdlCrtShader == CRT_SHADER_HYLLIAN)
-				CRT_Hyllian_Process(sdlCrtPixels, sdlCrtWidth, crt_display_height,
-				                    screen->pixels, screen->w, display_height,
-				                    screen->pitch, nScreenZoomX, nScreenZoomY,
-				                    scans);
-			else
-				CRT_EasyMode_Process(sdlCrtPixels, sdlCrtWidth, crt_display_height,
-				                     screen->pixels, screen->w, display_height,
-				                     screen->pitch, nScreenZoomX, nScreenZoomY,
-				                     scans);
-			for (row = crt_display_height; row < sdlCrtHeight; ++row) {
-				int source_row = display_height +
-					(row - crt_display_height) * status_height /
-					(sdlCrtHeight - crt_display_height);
-				const uint32_t *source = (const uint32_t *)
-					((const unsigned char *)screen->pixels +
-					 (size_t)source_row * screen->pitch);
-				uint32_t *target = sdlCrtPixels + (size_t)row * sdlCrtWidth;
-				int column, step = (screen->w << 16) / sdlCrtWidth, pos = 0;
-				/* Nearest-neighbour scaling of the status bar. */
-				for (column = 0; column < sdlCrtWidth; ++column, pos += step)
-					target[column] = source[pos >> 16];
-			}
-			SDL_UpdateTexture(sdlTexture, NULL, sdlCrtPixels,
-			                  sdlCrtWidth * (int)sizeof(uint32_t));
-		} else {
+		if (sdlCrtShader >= 0 && sdlCrtPixels)
+			Screen_CrtUpdate(screen);
+		else
 			SDL_UpdateTexture(sdlTexture, NULL, screen->pixels, screen->pitch);
-		}
 		/* Need to clear the renderer context for certain accelerated cards */
 		if (!bIsSoftwareRenderer)
 			SDL_RenderClear(sdlRenderer);
@@ -194,6 +304,10 @@ static void Screen_FreeSDL2Resources(void)
 	free(sdlCrtPixels);
 	sdlCrtPixels = NULL;
 	sdlCrtShader = -1;
+	free(sdlCrtStatusSeen);
+	sdlCrtStatusSeen = NULL;
+	sdlCrtStatusSize = 0;
+	Screen_CrtInvalidate();
 	if (sdlRenderer)
 	{
 		SDL_DestroyRenderer(sdlRenderer);
@@ -515,6 +629,8 @@ void Screen_SetTextureScale(int width, int height, int win_width, int win_height
 		sdlCrtWidth = texture_width;
 		sdlCrtHeight = texture_height;
 		sdlCrtShader = crt_shader;
+		/* A new texture and buffer: everything is drawn again. */
+		Screen_CrtInvalidate();
 
 #if ENABLE_SDL3
 		if (nearest)
