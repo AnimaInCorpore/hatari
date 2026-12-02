@@ -2,21 +2,22 @@
  * Software port of crt-easymode for Hatari's portable SDL renderer.
  *
  * The reference shader is CRT Shader by EasyMode, distributed under the GPL
- * in libretro/slang-shaders.  This implementation keeps its useful low-res
- * CRT stages: input gamma/dilation, sharp horizontal reconstruction, adaptive
- * scanline beam, RGB aperture grille, output gamma and brightness boost.
+ * in libretro/slang-shaders.  This implementation keeps its input
+ * gamma/dilation, adaptive scanline beam, output gamma and brightness boost;
+ * the horizontal softness and the phosphor mask are the Atari SC1224's
+ * (crt_sc1224.c), laid out on the tube by the video's pixel clock.
  *
  * Like the Hyllian pass it runs at the output resolution: the scanlines are
- * gaps between the video lines and the mask is one output pixel wide.  The
- * emulated raster is read in video pixels and lines (a raster the converter
- * zoomed with nScreenZoomX/Y is read one zoomed pixel per video pixel), and
- * the caller says how the monitor shows a line (one or two scanlines, or
- * interlaced without gaps).  The status bar is drawn by screen.c.
+ * gaps between the video lines.  The emulated raster is read in video pixels
+ * and lines (a raster the converter zoomed with nScreenZoomX/Y is read one
+ * zoomed pixel per video pixel), and the caller says how the monitor shows a
+ * line (one or two scanlines, or interlaced without gaps) and how long a
+ * video pixel lasts.  The status bar is drawn by screen.c.
  *
  * As in crt_hyllian.c, only changed video lines are reconstructed and only
  * the output rows they reach are drawn; the arithmetic is fixed point, the
- * scanline weight of a row is averaged over its height, and the output table
- * holds the mask, gamma and boost.
+ * scanline weight of a row is averaged over its height, the mask comes from
+ * a small table and the output table holds gamma and boost.
  */
 #include <math.h>
 #include <stdbool.h>
@@ -24,12 +25,14 @@
 #include <string.h>
 
 #include "crt_easymode.h"
+#include "crt_sc1224.h"
 
 #define EASYMODE_GAMMA_INPUT        2.0f
 #define EASYMODE_GAMMA_OUTPUT       1.8f
 #define EASYMODE_DILATION           1.0f
-#define EASYMODE_SHARPNESS_H        0.5f
-#define EASYMODE_MASK_STRENGTH      0.30f
+/* The average of the stripe mask the brightness was tuned with: one
+ * channel lit, two at 1 - 0.30. */
+#define EASYMODE_MASK_MEAN          ((1.0f + 2.0f * (1.0f - 0.30f)) / 3.0f)
 #define EASYMODE_SCANLINE_STRENGTH  1.0f
 #define EASYMODE_BEAM_WIDTH         1.5f
 #define EASYMODE_BRIGHT_MIN         0.35f
@@ -38,17 +41,13 @@
 
 #define LIN_BITS        14
 #define LIN_MAX         ((1 << LIN_BITS) - 1)
-#define FRAC_BITS       8
 #define SCALE_BITS      16
 #define ROW_SAMPLES     16
 
-typedef struct {
-	uint16_t c[3];      /* linear R, G, B */
-	uint16_t bright;    /* how much of the gap it fills, 0..256 */
-} lpix_t;
-
 static uint16_t input_lut[256];
-static uint8_t out_lit[LIN_MAX + 1], out_dim[LIN_MAX + 1];
+/* out_flat also has the mask's average, for a mask the output pixels
+ * cannot show. */
+static uint8_t out_lut[LIN_MAX + 1], out_flat[LIN_MAX + 1];
 
 /* Geometry, rebuilt when a dimension changes. */
 static struct {
@@ -56,13 +55,14 @@ static struct {
 	int src_width, src_height;
 	int zoom_x, zoom_y;
 	int scans_per_line;
+	float pixel_ns;
 	int columns, lines;
-	int *taps;          /* left video column per output column */
-	uint16_t *frac;     /* sharpened position between it and the next, FRAC_BITS */
+	sc1224_t crt;       /* kernel and mask */
 	int *rows;          /* video line per output row */
 	uint32_t *weight;   /* scanline weight per output row, SCALE_BITS */
-	lpix_t *line_px;    /* reconstructed lines: lines x dst_width */
-	uint16_t *filtered; /* one filtered video line: columns x 3 */
+	sc1224_px_t *line_px; /* reconstructed lines: lines x dst_width; aux: how
+	                       * much of the gap a pixel fills, 0..256 */
+	uint16_t *lin;      /* one video line linearized: columns x 3 */
 	uint32_t *seen;     /* the video pixels last reconstructed: lines x columns */
 	uint8_t *dirty;     /* per line: changed in this call */
 	bool valid;
@@ -71,7 +71,6 @@ static struct {
 static void init_luts(void)
 {
 	static bool ready;
-	const float dim = 1.0f - EASYMODE_MASK_STRENGTH;
 	int i;
 
 	if (ready)
@@ -86,15 +85,15 @@ static void init_luts(void)
 		input_lut[i] = (uint16_t)(powf(dilated, EASYMODE_GAMMA_INPUT /
 		                               (EASYMODE_DILATION + 1.0f)) * LIN_MAX + 0.5f);
 	}
-	/* Output transfer and the SC1224-friendly brightness boost, with the
-	 * grille's lit and dimmed channel. */
+	/* Output transfer and the brightness boost. */
 	for (i = 0; i <= LIN_MAX; ++i) {
 		const float v = (float)i / LIN_MAX;
-		float lit = powf(v, 1.0f / EASYMODE_GAMMA_OUTPUT) * EASYMODE_BRIGHT_BOOST;
-		float dv = powf(v * dim, 1.0f / EASYMODE_GAMMA_OUTPUT) * EASYMODE_BRIGHT_BOOST;
+		const float out = powf(v, 1.0f / EASYMODE_GAMMA_OUTPUT) * EASYMODE_BRIGHT_BOOST;
+		const float flat = powf(v * EASYMODE_MASK_MEAN, 1.0f / EASYMODE_GAMMA_OUTPUT) *
+		                   EASYMODE_BRIGHT_BOOST;
 
-		out_lit[i] = (uint8_t)((lit > 1.0f ? 1.0f : lit) * 255.0f + 0.5f);
-		out_dim[i] = (uint8_t)((dv > 1.0f ? 1.0f : dv) * 255.0f + 0.5f);
+		out_lut[i] = (uint8_t)((out > 1.0f ? 1.0f : out) * 255.0f + 0.5f);
+		out_flat[i] = (uint8_t)((flat > 1.0f ? 1.0f : flat) * 255.0f + 0.5f);
 	}
 	ready = true;
 }
@@ -106,12 +105,11 @@ static int clampi(int value, int low, int high)
 
 static void free_geometry(void)
 {
-	free(geo.taps);
-	free(geo.frac);
+	SC1224_Free(&geo.crt);
 	free(geo.rows);
 	free(geo.weight);
 	free(geo.line_px);
-	free(geo.filtered);
+	free(geo.lin);
 	free(geo.seen);
 	free(geo.dirty);
 	memset(&geo, 0, sizeof(geo));
@@ -128,15 +126,15 @@ static float scanline_weight(float fy)
 
 static bool update_geometry(int dst_width, int dst_height, int src_width,
                             int src_height, int zoom_x, int zoom_y,
-                            int scans_per_line)
+                            int scans_per_line, float pixel_ns)
 {
 	const int repeat = scans_per_line > 0 ? scans_per_line : 1;
-	int scans, x, y, s;
+	int scans, y, s;
 
-	if (geo.taps && geo.dst_width == dst_width && geo.dst_height == dst_height &&
+	if (geo.rows && geo.dst_width == dst_width && geo.dst_height == dst_height &&
 	    geo.src_width == src_width && geo.src_height == src_height &&
 	    geo.zoom_x == zoom_x && geo.zoom_y == zoom_y &&
-	    geo.scans_per_line == scans_per_line)
+	    geo.scans_per_line == scans_per_line && geo.pixel_ns == pixel_ns)
 		return true;
 
 	free_geometry();
@@ -145,37 +143,23 @@ static bool update_geometry(int dst_width, int dst_height, int src_width,
 	if (geo.columns < 1 || geo.lines < 1)
 		return false;
 
-	geo.taps = malloc(sizeof(int) * dst_width);
-	geo.frac = malloc(sizeof(uint16_t) * dst_width);
+	scans = geo.lines * repeat;
 	geo.rows = malloc(sizeof(int) * dst_height);
 	geo.weight = malloc(sizeof(uint32_t) * dst_height);
-	geo.line_px = malloc(sizeof(lpix_t) * (size_t)dst_width * geo.lines);
-	geo.filtered = malloc(sizeof(uint16_t) * 3 * geo.columns);
+	geo.line_px = malloc(sizeof(sc1224_px_t) * (size_t)dst_width * geo.lines);
+	geo.lin = malloc(sizeof(uint16_t) * 3 * geo.columns);
 	geo.seen = malloc(sizeof(uint32_t) * (size_t)geo.columns * geo.lines);
 	geo.dirty = malloc(geo.lines);
-	if (!geo.taps || !geo.frac || !geo.rows || !geo.weight || !geo.line_px ||
-	    !geo.filtered || !geo.seen || !geo.dirty) {
+	if (!geo.rows || !geo.weight || !geo.line_px || !geo.lin || !geo.seen ||
+	    !geo.dirty ||
+	    !SC1224_Init(&geo.crt, dst_width, dst_height, geo.columns, scans,
+	                 scans_per_line == 0, pixel_ns, EASYMODE_MASK_MEAN)) {
 		free_geometry();
 		return false;
 	}
 
-	/* Sharp interpolation between video pixel centres: the transition
-	 * is narrowed by the horizontal sharpness. */
-	for (x = 0; x < dst_width; ++x) {
-		float fx = ((float)x + 0.5f) * geo.columns / dst_width - 0.5f;
-		float base = floorf(fx);
-		float t = ((fx - base) - 0.5f) / (1.0f - EASYMODE_SHARPNESS_H) + 0.5f;
-
-		geo.taps[x] = clampi((int)base, 0, geo.columns - 1);
-		if (geo.taps[x] >= geo.columns - 1 || (int)base < 0)
-			t = 0.0f;
-		t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
-		geo.frac[x] = (uint16_t)lrintf(t * (1 << FRAC_BITS));
-	}
-
 	/* The scanline weight averaged over each output row (no beat between
 	 * the rows and the scanlines); interlaced lines leave no gaps. */
-	scans = geo.lines * repeat;
 	for (y = 0; y < dst_height; ++y) {
 		const float row = (float)scans / dst_height;
 		const float fy = ((float)y + 0.5f) * row;
@@ -196,94 +180,80 @@ static bool update_geometry(int dst_width, int dst_height, int src_width,
 	geo.zoom_x = zoom_x;
 	geo.zoom_y = zoom_y;
 	geo.scans_per_line = scans_per_line;
+	geo.pixel_ns = pixel_ns;
 	geo.valid = false;
 	return true;
 }
 
-/* One video line: the small three-tap blur of the horizontal sharpness in
- * linear light, then interpolated to every output column. */
-static void reconstruct_line(lpix_t *out, const uint32_t *seen)
+/* One video line in linear light through the monitor at every output
+ * column, with how much of the scanline gap each pixel fills. */
+static void reconstruct_line(sc1224_px_t *out, const uint32_t *seen)
 {
-	/* 0.16 * (1 - sharpness), in 1/256 */
-	const int blur = (int)lrintf(0.16f * (1.0f - EASYMODE_SHARPNESS_H) * 256.0f);
-	uint16_t *filtered = geo.filtered;
 	const int lo = (int)lrintf(EASYMODE_BRIGHT_MIN * 256.0f);
 	const int hi = (int)lrintf(EASYMODE_BRIGHT_MAX * 256.0f);
-	int x, c, shift;
+	uint16_t *lin = geo.lin;
+	int x;
 
 	for (x = 0; x < geo.columns; ++x) {
-		const uint32_t left = seen[x > 0 ? x - 1 : 0];
-		const uint32_t center = seen[x];
-		const uint32_t right = seen[x < geo.columns - 1 ? x + 1 : x];
+		const uint32_t p = seen[x];
 
-		for (c = 0, shift = 16; c < 3; ++c, shift -= 8)
-			filtered[x * 3 + c] = (uint16_t)((input_lut[(center >> shift) & 255] * (256 - 2 * blur) +
-			                       (input_lut[(left >> shift) & 255] +
-			                        input_lut[(right >> shift) & 255]) * blur + 128) >> 8);
+		lin[x * 3 + 0] = input_lut[(p >> 16) & 255];
+		lin[x * 3 + 1] = input_lut[(p >> 8) & 255];
+		lin[x * 3 + 2] = input_lut[p & 255];
 	}
-
+	SC1224_FilterLine(&geo.crt, out, lin, seen);
 	for (x = 0; x < geo.dst_width; ++x, ++out) {
-		const uint16_t *a = filtered + geo.taps[x] * 3;
-		const uint16_t *b = a + (geo.taps[x] < geo.columns - 1 ? 3 : 0);
-		const int t = geo.frac[x];
-		int max = 0, luma, bright;
+		int max = out->c[0] > out->c[1] ? out->c[0] : out->c[1];
+		int luma, bright;
 
-		for (c = 0; c < 3; ++c) {
-			const int v = a[c] + (((b[c] - a[c]) * t) >> FRAC_BITS);
-
-			out->c[c] = (uint16_t)v;
-			if (v > max)
-				max = v;
-		}
+		max = out->c[2] > max ? out->c[2] : max;
 		/* Bright pixels fill more of the gap: the mean of the brightest
 		 * channel and the luma, clamped, in 1/256. */
 		luma = (out->c[0] * 13933 + out->c[1] * 46871 + out->c[2] * 4732) >> 16;
 		bright = ((max + luma) * 128) >> LIN_BITS;
-		out->bright = (uint16_t)clampi(bright, lo, hi);
+		out->aux = (uint16_t)clampi(bright, lo, hi);
 	}
 }
 
-/* Output pixels from linear values (at most LIN_MAX) through the grille's
- * tables; dot 0, 1, 2 lights red, green, blue. */
-static inline uint32_t pack(unsigned r, unsigned g, unsigned b, int dot)
+/* A pixel from linear values (at most LIN_MAX) through the mask and the
+ * output table. */
+static inline uint32_t pack(uint32_t r, uint32_t g, uint32_t b, const uint16_t *m)
 {
-	if (dot == 0)
-		return (uint32_t)out_lit[r] << 16 | out_dim[g] << 8 | out_dim[b];
-	if (dot == 1)
-		return (uint32_t)out_dim[r] << 16 | out_lit[g] << 8 | out_dim[b];
-	return (uint32_t)out_dim[r] << 16 | out_dim[g] << 8 | out_lit[b];
+	return (uint32_t)out_lut[(r * m[0]) >> SC1224_MASK_BITS] << 16 |
+	       (uint32_t)out_lut[(g * m[1]) >> SC1224_MASK_BITS] << 8 |
+	       out_lut[(b * m[2]) >> SC1224_MASK_BITS];
 }
 
 /* One output row: each pixel scaled by the row's scanline weight, filled
  * towards full by its brightness (the pixel's scale never exceeds 1). */
-static void scan_row(uint32_t *out, const lpix_t *p, uint32_t weight, int width)
+static void scan_row(uint32_t *out, const sc1224_px_t *p, uint32_t weight,
+                     const uint16_t (*mask)[4], int width)
 {
 	const uint32_t gap = (1u << SCALE_BITS) - weight;
-	int x = 0, dot;
+	const uint8_t *mask_x = geo.crt.mask_x;
+	int x;
 
 	if (gap == 0) {
-		for (; x + 3 <= width; )
-			for (dot = 0; dot < 3; ++dot, ++x, ++p)
-				out[x] = pack(p->c[0], p->c[1], p->c[2], dot);
-		for (dot = 0; x < width; ++dot, ++x, ++p)
-			out[x] = pack(p->c[0], p->c[1], p->c[2], dot);
+		for (x = 0; x < width; ++x, ++p)
+			out[x] = pack(p->c[0], p->c[1], p->c[2], mask[mask_x[x]]);
 		return;
 	}
-	for (; x + 3 <= width; ) {
-		for (dot = 0; dot < 3; ++dot, ++x, ++p) {
-			const uint32_t scale = weight + ((p->bright * gap) >> 8);
+	if (geo.crt.uniform) {
+		for (x = 0; x < width; ++x, ++p) {
+			const uint32_t scale = weight + ((p->aux * gap) >> 8);
 
-			out[x] = pack((p->c[0] * scale) >> SCALE_BITS,
-			              (p->c[1] * scale) >> SCALE_BITS,
-			              (p->c[2] * scale) >> SCALE_BITS, dot);
+			out[x] = (uint32_t)out_flat[(p->c[0] * scale) >> SCALE_BITS] << 16 |
+			         (uint32_t)out_flat[(p->c[1] * scale) >> SCALE_BITS] << 8 |
+			         out_flat[(p->c[2] * scale) >> SCALE_BITS];
 		}
+		return;
 	}
-	for (dot = 0; x < width; ++dot, ++x, ++p) {
-		const uint32_t scale = weight + ((p->bright * gap) >> 8);
+	for (x = 0; x < width; ++x, ++p) {
+		const uint32_t scale = weight + ((p->aux * gap) >> 8);
 
 		out[x] = pack((p->c[0] * scale) >> SCALE_BITS,
 		              (p->c[1] * scale) >> SCALE_BITS,
-		              (p->c[2] * scale) >> SCALE_BITS, dot);
+		              (p->c[2] * scale) >> SCALE_BITS, mask[mask_x[x]]);
 	}
 }
 
@@ -295,7 +265,8 @@ void CRT_EasyMode_Invalidate(void)
 int CRT_EasyMode_Process(uint32_t *dst, int dst_width, int dst_height,
                          const uint32_t *src, int src_width, int src_height,
                          int src_pitch, int zoom_x, int zoom_y,
-                         int scans_per_line, int *first_row, int *last_row)
+                         int scans_per_line, float pixel_ns,
+                         int *first_row, int *last_row)
 {
 	int x, y, line, first = -1, last = -1;
 
@@ -309,7 +280,7 @@ int CRT_EasyMode_Process(uint32_t *dst, int dst_width, int dst_height,
 
 	init_luts();
 	if (!update_geometry(dst_width, dst_height, src_width, src_height,
-	                     zoom_x, zoom_y, scans_per_line))
+	                     zoom_x, zoom_y, scans_per_line, pixel_ns))
 		return 0;
 
 	for (line = 0; line < geo.lines; ++line) {
@@ -332,7 +303,7 @@ int CRT_EasyMode_Process(uint32_t *dst, int dst_width, int dst_height,
 	}
 
 	for (y = 0; y < dst_height; ++y) {
-		const lpix_t *p = geo.line_px + (size_t)geo.rows[y] * dst_width;
+		const sc1224_px_t *p = geo.line_px + (size_t)geo.rows[y] * dst_width;
 		const uint32_t weight = geo.weight[y];
 		uint32_t *out = dst + (size_t)y * dst_width;
 
@@ -342,7 +313,7 @@ int CRT_EasyMode_Process(uint32_t *dst, int dst_width, int dst_height,
 			first = y;
 		last = y;
 
-		scan_row(out, p, weight, dst_width);
+		scan_row(out, p, weight, geo.crt.mask[geo.crt.mask_y[y]], dst_width);
 	}
 
 	geo.valid = true;

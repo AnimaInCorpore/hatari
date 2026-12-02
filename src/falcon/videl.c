@@ -1063,6 +1063,17 @@ static uint16_t VIDEL_getScreenBpp(void)
  *	right border : hbb - hde-offset
  *	Graphics display : starts at cycle HDB and ends at cycle HDE.
  */
+static float crtPixelNs = 4.0e9f / 32084988.0f;
+
+/**
+ * How long a video pixel of the current mode lasts, in nanoseconds (the
+ * pixel clock's period), for the CRT display shaders.
+ */
+float VIDEL_GetCrtPixelNs(void)
+{
+	return crtPixelNs;
+}
+
 static int VIDEL_getScreenWidth(void)
 {
 	uint16_t hbb, hbe, hdb, hde, hht;
@@ -1105,6 +1116,9 @@ static int VIDEL_getScreenWidth(void)
 	hht = IoMem_ReadWord(0xff8282) & 0x1ff;
 
 	Videl_GetPixelCyclesAndDivider(&cycPerPixel, &divider);
+	/* Kept for VIDEL_GetCrtPixelNs(), like crtScansPerLine. */
+	crtPixelNs = cycPerPixel * 1.0e9f /
+	             ((IoMem_ReadWord(0xff82c0) & 4) ? 25175000.0f : 32084988.0f);
 
 	/* Compute hdb_offset and hde_offset */
 	if (videl.bUseSTShifter == false) {

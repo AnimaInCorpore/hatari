@@ -17,6 +17,7 @@ set(SOURCES
 	conv_st.c
 	sdl/crt_easymode.c
 	sdl/crt_hyllian.c
+	sdl/crt_sc1224.c
 	cycInt.c
 	cycles.c
 	dialog.c

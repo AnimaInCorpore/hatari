@@ -199,6 +199,11 @@ static void Screen_CrtUpdate(SDL_Surface *screen)
 	 * always draw one scanline per line. */
 	const int scans = ConfigureParams.System.nMachineType == MACHINE_FALCON
 		? VIDEL_GetCrtScansPerLine() : 1;
+	/* How long a video pixel lasts: the Videl's pixel clock, or the
+	 * shifter's 8 MHz (low) and 16 MHz (medium resolution). */
+	const float pixel_ns = ConfigureParams.System.nMachineType == MACHINE_FALCON
+		? VIDEL_GetCrtPixelNs()
+		: (STRes == ST_MEDIUM_RES ? 2.0e9f : 4.0e9f) / 32084988.0f;
 
 	if (nOpenDialogs > 0) {
 		/* Dialogs are drawn over the picture: show all of it plainly
@@ -221,12 +226,12 @@ static void Screen_CrtUpdate(SDL_Surface *screen)
 		drawn = CRT_Hyllian_Process(sdlCrtPixels, sdlCrtWidth, crt_display_height,
 		                            screen->pixels, screen->w, display_height,
 		                            screen->pitch, nScreenZoomX, nScreenZoomY,
-		                            scans, &first_row, &last_row);
+		                            scans, pixel_ns, &first_row, &last_row);
 	else
 		drawn = CRT_EasyMode_Process(sdlCrtPixels, sdlCrtWidth, crt_display_height,
 		                             screen->pixels, screen->w, display_height,
 		                             screen->pitch, nScreenZoomX, nScreenZoomY,
-		                             scans, &first_row, &last_row);
+		                             scans, pixel_ns, &first_row, &last_row);
 	if (drawn)
 		Screen_CrtUploadRows(first_row, last_row + 1);
 

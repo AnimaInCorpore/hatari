@@ -2,30 +2,30 @@
  * Software crt-hyllian pass for Hatari's portable SDL renderer.
  *
  * The reference shader is Hyllian's CRT shader, distributed by
- * libretro/glsl-shaders.  This implementation keeps the characteristic
- * stages that matter for Falcon RGB/TV presentation: gamma-linearized cubic
- * reconstruction with anti-ringing, an adaptive beam profile, phosphor mask,
- * and output gamma/colour boost.  It runs at the output resolution and
- * samples the emulated raster in video pixels and lines: a raster that the
- * converter zoomed (nScreenZoomX/Y) is read one zoomed pixel per video pixel.
- * The caller says how the monitor shows a line (one or two scanlines, or
- * interlaced without gaps), and the beam profile is laid out on those
- * scanlines.  Overscan geometry is owned by videl.c and the status bar by
- * screen.c.
+ * libretro/glsl-shaders.  This implementation keeps its gamma-linearized
+ * processing, its adaptive beam profile and its output gamma/colour boost;
+ * the horizontal softness and the phosphor mask are the Atari SC1224's
+ * (crt_sc1224.c), laid out on the tube by the video's pixel clock.  It runs
+ * at the output resolution and samples the emulated raster in video pixels
+ * and lines: a raster that the converter zoomed (nScreenZoomX/Y) is read one
+ * zoomed pixel per video pixel.  The caller says how the monitor shows a
+ * line (one or two scanlines, or interlaced without gaps) and how long a
+ * video pixel lasts.  Overscan geometry is owned by videl.c and the status
+ * bar by screen.c.
  *
  * Cost per frame:
  * - only the video lines whose pixels changed since the last call are
  *   reconstructed, and only the output rows they reach are drawn (a still
  *   picture, or a status bar update, costs a compare per line);
- * - a line is linearized once per video pixel, then reconstructed at every
- *   output column with fixed-point cubic weights; the beam table index (the
- *   brightest channel) is kept with it;
+ * - a line is linearized once per video pixel, then filtered at every
+ *   output column with the monitor's fixed-point kernel; the beam table
+ *   index (the brightest channel) is kept with it;
  * - the beam weights of every output row come from tables made with the
  *   geometry, one per row position between two scanlines (in 1/4096 of a
  *   scanline: coarser steps beat against the scanlines in a window that is
  *   not a whole number of rows per scanline);
- * - the output pass is integer: two multiply-adds a channel and a table that
- *   holds the mask, the colour boost and the output gamma.
+ * - the output pass is integer: two multiply-adds a channel, the mask's
+ *   transmission from a small table, and a table for the boost and gamma.
  */
 #include <math.h>
 #include <stdbool.h>
@@ -33,6 +33,7 @@
 #include <string.h>
 
 #include "crt_hyllian.h"
+#include "crt_sc1224.h"
 
 #define HYLLIAN_INPUT_GAMMA         2.4f
 #define HYLLIAN_OUTPUT_GAMMA        2.2f
@@ -40,42 +41,39 @@
 #define HYLLIAN_BEAM_MAX_WIDTH      1.00f
 #define HYLLIAN_SCANLINE_STRENGTH   0.58f
 #define HYLLIAN_COLOR_BOOST         1.25f
-#define HYLLIAN_MASK_INTENSITY      0.38f
+/* The average of the stripe mask the brightness was tuned with: one
+ * channel lit, two at 1 - 0.38. */
+#define HYLLIAN_MASK_MEAN           ((1.0f + 2.0f * (1.0f - 0.38f)) / 3.0f)
 
-/* Linear light in 14 bits; cubic weights in 14 bits; beam weights in 16. */
+/* Linear light in 14 bits; beam weights in 16. */
 #define LIN_BITS        14
 #define LIN_MAX         ((1 << LIN_BITS) - 1)
-#define CUBIC_BITS      14
 #define BEAM_BITS       16
 #define BEAM_LEVELS     256             /* by the brightest channel */
 #define BEAM_PHASES     4096            /* row positions between two scanlines */
 #define OUT_LUT_SIZE    (2 << LIN_BITS) /* room for two beams' sum */
 
-typedef struct {
-	uint16_t c[3];  /* linear R, G, B */
-	uint16_t beam;  /* beam table index: the brightest channel */
-} lpix_t;
-
 static uint16_t lin_lut[256];
-/* Output gamma with the mask (lit / dimmed channel) and boost folded in. */
-static uint8_t out_lit[OUT_LUT_SIZE], out_dim[OUT_LUT_SIZE];
-static int out_luts_boost = -1;         /* the boost they were made for */
+/* Output gamma with the boost folded in; out_flat also has the mask's
+ * average, for a mask the output pixels cannot show. */
+static uint8_t out_lut[OUT_LUT_SIZE], out_flat[OUT_LUT_SIZE];
+static int out_lut_boost = -1;          /* the boost it was made for */
 /* Beam weights by phase: [brightness], the line's weight at that distance;
  * made for the phases the rows use. */
 static uint16_t *beam[BEAM_PHASES + 1];
 
-/* Geometry, rebuilt when a dimension changes. */
+/* Geometry, rebuilt when a dimension or the pixel clock changes. */
 static struct {
 	int dst_width, dst_height;
 	int src_width, src_height;
 	int zoom_x, zoom_y;
 	int scans_per_line;
+	float pixel_ns;
 	int columns, lines;
-	int *taps;              /* 4 video columns per output column */
-	int32_t *weights;       /* 4 cubic weights per output column */
+	sc1224_t crt;           /* kernel and mask */
 	int *rows;              /* 2 video lines per output row */
 	uint16_t *phase;        /* beam phase of the first line per output row */
-	lpix_t *line_px;        /* reconstructed lines: lines x dst_width */
+	sc1224_px_t *line_px;   /* reconstructed lines: lines x dst_width; aux = beam */
 	uint16_t *lin;          /* one video line linearized: columns x 3 */
 	uint32_t *seen;         /* the video pixels last reconstructed: lines x columns */
 	uint8_t *dirty;         /* per line: changed in this call */
@@ -94,23 +92,23 @@ static void init_luts(void)
 	ready = true;
 }
 
-static void init_out_luts(bool boost)
+static void init_out_lut(bool boost)
 {
-	const float dim = 1.0f - HYLLIAN_MASK_INTENSITY;
 	const float gain = boost ? HYLLIAN_COLOR_BOOST : 1.0f;
 	int i;
 
-	if (out_luts_boost == boost)
+	if (out_lut_boost == boost)
 		return;
 	for (i = 0; i < OUT_LUT_SIZE; ++i) {
 		float v = (float)i / LIN_MAX * gain;
-		float lit = v > 1.0f ? 1.0f : v;
-		float dv = v * dim > 1.0f ? 1.0f : v * dim;
+		float f = v * HYLLIAN_MASK_MEAN;
 
-		out_lit[i] = (uint8_t)(powf(lit, 1.0f / HYLLIAN_OUTPUT_GAMMA) * 255.0f + 0.5f);
-		out_dim[i] = (uint8_t)(powf(dv, 1.0f / HYLLIAN_OUTPUT_GAMMA) * 255.0f + 0.5f);
+		v = v > 1.0f ? 1.0f : v;
+		f = f > 1.0f ? 1.0f : f;
+		out_lut[i] = (uint8_t)(powf(v, 1.0f / HYLLIAN_OUTPUT_GAMMA) * 255.0f + 0.5f);
+		out_flat[i] = (uint8_t)(powf(f, 1.0f / HYLLIAN_OUTPUT_GAMMA) * 255.0f + 0.5f);
 	}
-	out_luts_boost = boost;
+	out_lut_boost = boost;
 }
 
 /* exp(-(4 * strength * d / width)^2) at the distance of phase p, the width
@@ -143,8 +141,7 @@ static int clampi(int value, int low, int high)
 
 static void free_geometry(void)
 {
-	free(geo.taps);
-	free(geo.weights);
+	SC1224_Free(&geo.crt);
 	free(geo.rows);
 	free(geo.phase);
 	free(geo.line_px);
@@ -156,15 +153,15 @@ static void free_geometry(void)
 
 static bool update_geometry(int dst_width, int dst_height, int src_width,
                             int src_height, int zoom_x, int zoom_y,
-                            int scans_per_line)
+                            int scans_per_line, float pixel_ns)
 {
 	const int repeat = scans_per_line > 0 ? scans_per_line : 1;
-	int scans, x, y;
+	int scans, y;
 
-	if (geo.taps && geo.dst_width == dst_width && geo.dst_height == dst_height &&
+	if (geo.rows && geo.dst_width == dst_width && geo.dst_height == dst_height &&
 	    geo.src_width == src_width && geo.src_height == src_height &&
 	    geo.zoom_x == zoom_x && geo.zoom_y == zoom_y &&
-	    geo.scans_per_line == scans_per_line)
+	    geo.scans_per_line == scans_per_line && geo.pixel_ns == pixel_ns)
 		return true;
 
 	free_geometry();
@@ -172,49 +169,26 @@ static bool update_geometry(int dst_width, int dst_height, int src_width,
 	geo.lines = src_height / zoom_y;
 	if (geo.columns < 1 || geo.lines < 1)
 		return false;
+	scans = geo.lines * repeat;
 
-	geo.taps = malloc(sizeof(int) * 4 * dst_width);
-	geo.weights = malloc(sizeof(int32_t) * 4 * dst_width);
 	geo.rows = malloc(sizeof(int) * 2 * dst_height);
 	geo.phase = malloc(sizeof(uint16_t) * dst_height);
-	geo.line_px = malloc(sizeof(lpix_t) * (size_t)dst_width * geo.lines);
+	geo.line_px = malloc(sizeof(sc1224_px_t) * (size_t)dst_width * geo.lines);
 	geo.lin = malloc(sizeof(uint16_t) * 3 * geo.columns);
 	geo.seen = malloc(sizeof(uint32_t) * (size_t)geo.columns * geo.lines);
 	geo.dirty = malloc(geo.lines);
-	if (!geo.taps || !geo.weights || !geo.rows || !geo.phase || !geo.line_px ||
-	    !geo.lin || !geo.seen || !geo.dirty) {
+	if (!geo.rows || !geo.phase || !geo.line_px || !geo.lin || !geo.seen ||
+	    !geo.dirty ||
+	    !SC1224_Init(&geo.crt, dst_width, dst_height, geo.columns, scans,
+	                 scans_per_line == 0, pixel_ns, HYLLIAN_MASK_MEAN)) {
 		free_geometry();
 		return false;
-	}
-
-	/* Output pixel centres mapped onto video pixel centres. */
-	for (x = 0; x < dst_width; ++x) {
-		float fx = ((float)x + 0.5f) * geo.columns / dst_width - 0.5f;
-		const float fx_floor = floorf(fx);
-		int ix = (int)fx_floor;
-		float t = fx - ix, t2 = t * t, t3 = t2 * t;
-		/* Catmull-Rom, Hyllian's default B=0/C=0.5 Mitchell-Netravali. */
-		float w[4] = {
-			-0.5f * t3 + t2 - 0.5f * t,
-			1.5f * t3 - 2.5f * t2 + 1.0f,
-			-1.5f * t3 + 2.0f * t2 + 0.5f * t,
-			0.5f * t3 - 0.5f * t2
-		};
-		int k, sum = 0;
-
-		for (k = 0; k < 4; ++k) {
-			geo.taps[x * 4 + k] = clampi(ix - 1 + k, 0, geo.columns - 1);
-			geo.weights[x * 4 + k] = (int32_t)lrintf(w[k] * (1 << CUBIC_BITS));
-			sum += geo.weights[x * 4 + k];
-		}
-		geo.weights[x * 4 + 1] += (1 << CUBIC_BITS) - sum;	/* exactly 1 */
 	}
 
 	/* Each output row lies between two scanlines; the beam profile of
 	 * both is evaluated at its distance from their centres, and each
 	 * scanline shows the video line it repeats.  Interlaced lines have no
 	 * gaps between them and are laid out one per line. */
-	scans = geo.lines * repeat;
 	for (y = 0; y < dst_height; ++y) {
 		float fy = ((float)y + 0.5f) * scans / dst_height - 0.5f;
 		const float fy_floor = floorf(fy);
@@ -237,18 +211,17 @@ static bool update_geometry(int dst_width, int dst_height, int src_width,
 	geo.zoom_x = zoom_x;
 	geo.zoom_y = zoom_y;
 	geo.scans_per_line = scans_per_line;
+	geo.pixel_ns = pixel_ns;
 	geo.valid = false;
 	return true;
 }
 
-/* Linear-light cubic reconstruction of one video line at every output
- * column, clamped to the two central samples (anti-ringing). */
-static void reconstruct_line(lpix_t *out, const uint32_t *seen)
+/* One video line in linear light through the monitor at every output
+ * column, with its beam table index. */
+static void reconstruct_line(sc1224_px_t *out, const uint32_t *seen)
 {
-	const int *taps = geo.taps;
-	const int32_t *weights = geo.weights;
 	uint16_t *lin = geo.lin;
-	int x, c;
+	int x;
 
 	for (x = 0; x < geo.columns; ++x) {
 		const uint32_t p = seen[x];
@@ -257,87 +230,61 @@ static void reconstruct_line(lpix_t *out, const uint32_t *seen)
 		lin[x * 3 + 1] = lin_lut[(p >> 8) & 255];
 		lin[x * 3 + 2] = lin_lut[p & 255];
 	}
+	SC1224_FilterLine(&geo.crt, out, lin, seen);
+	for (x = 0; x < geo.dst_width; ++x, ++out) {
+		int bright = out->c[0] > out->c[1] ? out->c[0] : out->c[1];
 
-	for (x = 0; x < geo.dst_width; ++x, taps += 4, weights += 4, ++out) {
-		const uint16_t *s0 = lin + taps[0] * 3, *s1 = lin + taps[1] * 3;
-		const uint16_t *s2 = lin + taps[2] * 3, *s3 = lin + taps[3] * 3;
-		int bright = 0;
-
-		if (seen[taps[0]] == seen[taps[1]] && seen[taps[1]] == seen[taps[2]] &&
-		    seen[taps[2]] == seen[taps[3]]) {
-			/* flat: the cubic gives the pixel back */
-			for (c = 0; c < 3; ++c) {
-				out->c[c] = s1[c];
-				if (s1[c] > bright)
-					bright = s1[c];
-			}
-		} else {
-			for (c = 0; c < 3; ++c) {
-				const int lo = s1[c] < s2[c] ? s1[c] : s2[c];
-				const int hi = s1[c] < s2[c] ? s2[c] : s1[c];
-				int v = (s0[c] * weights[0] + s1[c] * weights[1] +
-				         s2[c] * weights[2] + s3[c] * weights[3] +
-				         (1 << (CUBIC_BITS - 1))) >> CUBIC_BITS;
-
-				v = v < lo ? lo : v > hi ? hi : v;
-				out->c[c] = (uint16_t)v;
-				if (v > bright)
-					bright = v;
-			}
-		}
-		out->beam = (uint16_t)(bright >> (LIN_BITS - 8));
+		bright = out->c[2] > bright ? out->c[2] : bright;
+		out->aux = (uint16_t)(bright >> (LIN_BITS - 8));
 	}
 }
 
-/* Output pixels: linear values (LIN_BITS; two beams' sum stays below
- * OUT_LUT_SIZE: 2 * LIN_MAX * 65535 >> 16) through the grille's tables. */
-static inline uint32_t pack_r(unsigned r, unsigned g, unsigned b)
+/* A pixel from linear values (two beams' sum stays below OUT_LUT_SIZE:
+ * 2 * LIN_MAX * 65535 >> 16) through the mask and the output table. */
+static inline uint32_t pack(uint32_t r, uint32_t g, uint32_t b, const uint16_t *m)
 {
-	return (uint32_t)out_lit[r] << 16 | out_dim[g] << 8 | out_dim[b];
-}
-
-static inline uint32_t pack_g(unsigned r, unsigned g, unsigned b)
-{
-	return (uint32_t)out_dim[r] << 16 | out_lit[g] << 8 | out_dim[b];
-}
-
-static inline uint32_t pack_b(unsigned r, unsigned g, unsigned b)
-{
-	return (uint32_t)out_dim[r] << 16 | out_dim[g] << 8 | out_lit[b];
+	return (uint32_t)out_lut[(r * m[0]) >> SC1224_MASK_BITS] << 16 |
+	       (uint32_t)out_lut[(g * m[1]) >> SC1224_MASK_BITS] << 8 |
+	       out_lut[(b * m[2]) >> SC1224_MASK_BITS];
 }
 
 /* One output row from two reconstructed lines and their beam tables. */
-static void beam_row(uint32_t *out, const lpix_t *p0, const lpix_t *p1,
-                     const uint16_t *b0, const uint16_t *b1, int width)
+static void beam_row(uint32_t *out, const sc1224_px_t *p0, const sc1224_px_t *p1,
+                     const uint16_t *b0, const uint16_t *b1,
+                     const uint16_t (*mask)[4], int width)
 {
-	int x = 0;
+	const uint8_t *mask_x = geo.crt.mask_x;
+	int x;
 
-#define BEAM_PIXEL(PACK) do { 		const uint32_t d0 = b0[p0->beam], d1 = b1[p1->beam]; 		out[x++] = PACK((p0->c[0] * d0 + p1->c[0] * d1) >> BEAM_BITS, 		                (p0->c[1] * d0 + p1->c[1] * d1) >> BEAM_BITS, 		                (p0->c[2] * d0 + p1->c[2] * d1) >> BEAM_BITS); 		++p0, ++p1; 	} while (0)
+	if (geo.crt.uniform) {
+		for (x = 0; x < width; ++x, ++p0, ++p1) {
+			const uint32_t d0 = b0[p0->aux], d1 = b1[p1->aux];
 
-	for (; x + 3 <= width; ) {
-		BEAM_PIXEL(pack_r);
-		BEAM_PIXEL(pack_g);
-		BEAM_PIXEL(pack_b);
+			out[x] = (uint32_t)out_flat[(p0->c[0] * d0 + p1->c[0] * d1) >> BEAM_BITS] << 16 |
+			         (uint32_t)out_flat[(p0->c[1] * d0 + p1->c[1] * d1) >> BEAM_BITS] << 8 |
+			         out_flat[(p0->c[2] * d0 + p1->c[2] * d1) >> BEAM_BITS];
+		}
+		return;
 	}
-	if (x < width)
-		BEAM_PIXEL(pack_r);
-	if (x < width)
-		BEAM_PIXEL(pack_g);
-#undef BEAM_PIXEL
+	for (x = 0; x < width; ++x, ++p0, ++p1) {
+		const uint32_t d0 = b0[p0->aux], d1 = b1[p1->aux];
+
+		out[x] = pack((p0->c[0] * d0 + p1->c[0] * d1) >> BEAM_BITS,
+		              (p0->c[1] * d0 + p1->c[1] * d1) >> BEAM_BITS,
+		              (p0->c[2] * d0 + p1->c[2] * d1) >> BEAM_BITS,
+		              mask[mask_x[x]]);
+	}
 }
 
 /* One output row of the nearest line (interlace: no gaps). */
-static void flat_row(uint32_t *out, const lpix_t *p, int width)
+static void flat_row(uint32_t *out, const sc1224_px_t *p,
+                     const uint16_t (*mask)[4], int width)
 {
+	const uint8_t *mask_x = geo.crt.mask_x;
 	int x;
 
-	for (x = 0; x < width; ++x, ++p) {
-		const int dot = x % 3;
-
-		out[x] = dot == 0 ? pack_r(p->c[0], p->c[1], p->c[2])
-		       : dot == 1 ? pack_g(p->c[0], p->c[1], p->c[2])
-		       : pack_b(p->c[0], p->c[1], p->c[2]);
-	}
+	for (x = 0; x < width; ++x, ++p)
+		out[x] = pack(p->c[0], p->c[1], p->c[2], mask[mask_x[x]]);
 }
 
 void CRT_Hyllian_Invalidate(void)
@@ -348,7 +295,8 @@ void CRT_Hyllian_Invalidate(void)
 int CRT_Hyllian_Process(uint32_t *dst, int dst_width, int dst_height,
                         const uint32_t *src, int src_width, int src_height,
                         int src_pitch, int zoom_x, int zoom_y,
-                        int scans_per_line, int *first_row, int *last_row)
+                        int scans_per_line, float pixel_ns,
+                        int *first_row, int *last_row)
 {
 	bool scanlines;
 	int x, y, line, first = -1, last = -1;
@@ -363,11 +311,11 @@ int CRT_Hyllian_Process(uint32_t *dst, int dst_width, int dst_height,
 
 	init_luts();
 	if (!update_geometry(dst_width, dst_height, src_width, src_height,
-	                     zoom_x, zoom_y, scans_per_line))
+	                     zoom_x, zoom_y, scans_per_line, pixel_ns))
 		return 0;
 	scanlines = scans_per_line > 0;
-	if (out_luts_boost != scanlines) {
-		init_out_luts(scanlines);
+	if (out_lut_boost != scanlines) {
+		init_out_lut(scanlines);
 		geo.valid = false;
 	}
 
@@ -393,8 +341,9 @@ int CRT_Hyllian_Process(uint32_t *dst, int dst_width, int dst_height,
 
 	for (y = 0; y < dst_height; ++y) {
 		const int line0 = geo.rows[y * 2], line1 = geo.rows[y * 2 + 1];
-		const lpix_t *p0 = geo.line_px + (size_t)line0 * dst_width;
-		const lpix_t *p1 = geo.line_px + (size_t)line1 * dst_width;
+		const sc1224_px_t *p0 = geo.line_px + (size_t)line0 * dst_width;
+		const sc1224_px_t *p1 = geo.line_px + (size_t)line1 * dst_width;
+		const uint16_t (*mask)[4] = geo.crt.mask[geo.crt.mask_y[y]];
 		uint32_t *out = dst + (size_t)y * dst_width;
 
 		if (geo.valid && !geo.dirty[line0] && !geo.dirty[line1])
@@ -405,9 +354,10 @@ int CRT_Hyllian_Process(uint32_t *dst, int dst_width, int dst_height,
 
 		if (scanlines)
 			beam_row(out, p0, p1, beam[geo.phase[y]],
-			         beam[BEAM_PHASES - geo.phase[y]], dst_width);
+			         beam[BEAM_PHASES - geo.phase[y]], mask, dst_width);
 		else
-			flat_row(out, geo.phase[y] >= BEAM_PHASES / 2 ? p1 : p0, dst_width);
+			flat_row(out, geo.phase[y] >= BEAM_PHASES / 2 ? p1 : p0,
+			         mask, dst_width);
 	}
 
 	geo.valid = true;
