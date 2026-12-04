@@ -1321,7 +1321,17 @@ int SDLGui_DoDialogExt(SGOBJ *dlg, bool (*isEventOut)(SDL_EventType), SDL_Event 
 	}
 
 	if (JoyUI_NumJoysticks() > 0)
+	{
+#if ENABLE_SDL3
+		/* SDL 3 opens by instance ID, not by list position */
+		SDL_JoystickID *ids = SDL_GetJoysticks(NULL);
+		if (ids)
+			joy = SDL_OpenJoystick(ids[0]);
+		SDL_free(ids);
+#else
 		joy = SDL_JoystickOpen(0);
+#endif
+	}
 
 	Dprintf(("ENTER - obj: %d, old: %d, ret: %d\n", obj, oldbutton, retbutton));
 

@@ -107,6 +107,15 @@ void JoyUI_Init(void)
 {
 	int i;
 
+#if ENABLE_SDL3 && defined(__APPLE__)
+	/* SDL 3's GameController ("MFi") driver takes some pads away from the
+	 * other drivers, and then does not list them to a program like this by
+	 * the time they are scanned below: with it a generic USB gamepad
+	 * (0810:0001) was not found at all.  IOKit and HIDAPI do find it.
+	 * SDL_JOYSTICK_MFI=1 in the environment brings the driver back. */
+	SDL_SetHint(SDL_HINT_JOYSTICK_MFI, "0");
+#endif
+
 	/* Initialise SDL's joystick subsystem: */
 #if ENABLE_SDL3
 	if (!SDL_InitSubSystem(SDL_INIT_JOYSTICK))
@@ -120,7 +129,6 @@ void JoyUI_Init(void)
 
 	/* Scan joystick connection array for working joysticks */
 #if ENABLE_SDL3
-	/* FIXME: The joy_ids handling likely needs some more works... */
 	joy_ids = SDL_GetJoysticks(&nPadsConnected);
 #else
 	nPadsConnected = SDL_NumJoysticks();
@@ -128,7 +136,12 @@ void JoyUI_Init(void)
 	for (i = 0; i < nPadsConnected && i < JOYSTICK_COUNT ; i++)
 	{
 		/* Open the joystick for use */
+#if ENABLE_SDL3
+		/* SDL 3 opens by instance ID (never 0), not by list position */
+		sdlJoystick[i] = SDL_OpenJoystick(joy_ids[i]);
+#else
 		sdlJoystick[i] = SDL_JoystickOpen(i);
+#endif
 		/* Is joystick ok? */
 		if (sdlJoystick[i] != NULL)
 		{

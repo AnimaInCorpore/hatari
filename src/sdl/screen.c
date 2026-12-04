@@ -933,8 +933,10 @@ void Screen_Init(void)
 		Main_ErrorExit("Could not initialize the SDL library:", SDL_GetError(), -1);
 	}
 
-	/* Get information about desktop resolution */
-	dm = SDL_GetDesktopDisplayMode(1);
+	/* Get information about desktop resolution.  Display IDs are not
+	 * indices: SDL3 numbers them from the counter it also uses for
+	 * joysticks, which are initialized before the video subsystem */
+	dm = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
 	if (dm)
 	{
 		desktop_width = dm->w;
