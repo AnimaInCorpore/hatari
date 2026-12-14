@@ -37,6 +37,10 @@
  *   display shows) its brightest point is 1 and its darkest is lifted to
  *   keep the average.
  */
+#include "config.h"
+#if ENABLE_SDL3 && !defined(__EMSCRIPTEN__)
+#include <SDL3/SDL.h>
+#endif
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -267,4 +271,90 @@ void SC1224_FilterLine(const sc1224_t *g, sc1224_px_t *out,
 		out->c[1] = (uint16_t)((gr + (1u << (SC1224_WEIGHT_BITS - 1))) >> SC1224_WEIGHT_BITS);
 		out->c[2] = (uint16_t)((b + (1u << (SC1224_WEIGHT_BITS - 1))) >> SC1224_WEIGHT_BITS);
 	}
+}
+
+/* Large outputs are CPU-bound. Give each worker a disjoint band. Only
+ * the caller touches the SDL texture. Sleep between passes so emulation
+ * never competes with spinning workers. SDL2 and web builds stay serial. */
+#if ENABLE_SDL3 && !defined(__EMSCRIPTEN__)
+typedef struct {
+	SDL_Thread *thread;
+	SDL_Semaphore *start, *done;
+	sc1224_job_t job;
+	uint32_t *dst;
+	int first, end;
+} Worker;
+
+static Worker workers[SC1224_THREADS-1];
+static int count;
+
+static int SDLCALL worker_main(void *arg)
+{
+	Worker *w = arg;
+	for (;;) {
+		SDL_WaitSemaphore(w->start);
+		if (!w->job)
+			return 0;
+		w->job(w->dst, w->first, w->end, (int)(w - workers) + 1);
+		SDL_SignalSemaphore(w->done);
+	}
+}
+
+static bool start_worker(Worker *w)
+{
+	w->start = SDL_CreateSemaphore(0);
+	w->done = SDL_CreateSemaphore(0);
+	if (w->start && w->done)
+		w->thread = SDL_CreateThread(worker_main, "CRT", w);
+	if (w->thread)
+		return true;
+	if (w->start) SDL_DestroySemaphore(w->start);
+	if (w->done) SDL_DestroySemaphore(w->done);
+	return false;
+}
+#endif
+
+void SC1224_Run(sc1224_job_t job, uint32_t *dst, int begin, int end, size_t pixels)
+{
+#if ENABLE_SDL3 && !defined(__EMSCRIPTEN__)
+	int rows = end - begin;
+	int n = (int)(pixels / 100000);
+	if (n > 0) {
+		int cpus = SDL_GetNumLogicalCPUCores();
+		if (cpus < 1) cpus = 1;
+		if (n > cpus - 1) n = cpus - 1;
+		if (n >= SC1224_THREADS) n = SC1224_THREADS - 1;
+		while (count < n && start_worker(&workers[count]))
+			++count;
+		if (n > count) n = count;
+		for (int i = 0; i < n; ++i) {
+			Worker *w = &workers[i];
+			w->job = job;
+			w->dst = dst;
+			w->first = begin + rows * (i+1) / (n+1);
+			w->end = begin + rows * (i+2) / (n+1);
+			SDL_SignalSemaphore(w->start);
+		}
+		job(dst, begin, begin + rows / (n+1), 0);
+		for (int i = 0; i < n; ++i)
+			SDL_WaitSemaphore(workers[i].done);
+		return;
+	}
+#endif
+	job(dst, begin, end, 0);
+}
+
+void SC1224_Shutdown(void)
+{
+#if ENABLE_SDL3 && !defined(__EMSCRIPTEN__)
+	while (count) {
+		Worker *w = &workers[--count];
+		w->job = NULL;
+		SDL_SignalSemaphore(w->start);
+		SDL_WaitThread(w->thread, NULL);
+		SDL_DestroySemaphore(w->start);
+		SDL_DestroySemaphore(w->done);
+		w->thread = NULL;
+	}
+#endif
 }

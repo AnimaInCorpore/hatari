@@ -147,8 +147,8 @@ static bool update_geometry(int dst_width, int dst_height, int src_width,
 	geo.rows = malloc(sizeof(int) * dst_height);
 	geo.weight = malloc(sizeof(uint32_t) * dst_height);
 	geo.line_px = malloc(sizeof(sc1224_px_t) * (size_t)dst_width * geo.lines);
-	geo.lin = malloc(sizeof(uint16_t) * 3 * geo.columns);
-	geo.seen = malloc(sizeof(uint32_t) * (size_t)geo.columns * geo.lines);
+	geo.lin = malloc(sizeof(uint16_t) * 3 * geo.columns * SC1224_THREADS);
+	geo.seen = calloc((size_t)geo.columns * geo.lines, sizeof(uint32_t));
 	geo.dirty = malloc(geo.lines);
 	if (!geo.rows || !geo.weight || !geo.line_px || !geo.lin || !geo.seen ||
 	    !geo.dirty ||
@@ -187,11 +187,10 @@ static bool update_geometry(int dst_width, int dst_height, int src_width,
 
 /* One video line in linear light through the monitor at every output
  * column, with how much of the scanline gap each pixel fills. */
-static void reconstruct_line(sc1224_px_t *out, const uint32_t *seen)
+static void reconstruct_line(sc1224_px_t *out, const uint32_t *seen, uint16_t *lin)
 {
 	const int lo = (int)lrintf(EASYMODE_BRIGHT_MIN * 256.0f);
 	const int hi = (int)lrintf(EASYMODE_BRIGHT_MAX * 256.0f);
-	uint16_t *lin = geo.lin;
 	int x;
 
 	for (x = 0; x < geo.columns; ++x) {
@@ -262,6 +261,34 @@ void CRT_EasyMode_Invalidate(void)
 	geo.valid = false;
 }
 
+static void reconstruct(uint32_t *unused, int begin, int end, int id)
+{
+	uint16_t *lin = geo.lin + (size_t)id * 3 * geo.columns;
+
+	for (int line = begin; line < end; ++line) {
+		if (geo.dirty[line])
+			reconstruct_line(geo.line_px + (size_t)line * geo.dst_width,
+			                 geo.seen + (size_t)line * geo.columns, lin);
+	}
+}
+
+static void shade(uint32_t *dst, int begin, int end, int id)
+{
+	const int dst_width = geo.dst_width;
+	int y;
+
+	for (y = begin; y < end; ++y) {
+		const sc1224_px_t *p = geo.line_px + (size_t)geo.rows[y] * dst_width;
+		const uint32_t weight = geo.weight[y];
+		uint32_t *out = dst + (size_t)y * dst_width;
+
+		if (!geo.dirty[geo.rows[y]])
+			continue;
+
+		scan_row(out, p, weight, geo.crt.mask[geo.crt.mask_y[y]], dst_width);
+	}
+}
+
 int CRT_EasyMode_Process(uint32_t *dst, int dst_width, int dst_height,
                          const uint32_t *src, int src_width, int src_height,
                          int src_pitch, int zoom_x, int zoom_y,
@@ -269,6 +296,7 @@ int CRT_EasyMode_Process(uint32_t *dst, int dst_width, int dst_height,
                          int *first_row, int *last_row)
 {
 	int x, y, line, first = -1, last = -1;
+	int changed_lines = 0, changed_rows = 0;
 
 	*first_row = *last_row = -1;
 	if (dst_width < 1 || dst_height < 1)
@@ -299,22 +327,22 @@ int CRT_EasyMode_Process(uint32_t *dst, int dst_width, int dst_height,
 		}
 		geo.dirty[line] = changed;
 		if (changed)
-			reconstruct_line(geo.line_px + (size_t)line * dst_width, seen);
+			++changed_lines;
 	}
 
+	if (!changed_lines)
+		return 0;
+	SC1224_Run(reconstruct, NULL, 0, geo.lines, (size_t)changed_lines * dst_width);
 	for (y = 0; y < dst_height; ++y) {
-		const sc1224_px_t *p = geo.line_px + (size_t)geo.rows[y] * dst_width;
-		const uint32_t weight = geo.weight[y];
-		uint32_t *out = dst + (size_t)y * dst_width;
-
-		if (geo.valid && !geo.dirty[geo.rows[y]])
-			continue;
-		if (first < 0)
-			first = y;
-		last = y;
-
-		scan_row(out, p, weight, geo.crt.mask[geo.crt.mask_y[y]], dst_width);
+		if (geo.dirty[geo.rows[y]]) {
+			if (first < 0)
+				first = y;
+			last = y;
+			++changed_rows;
+		}
 	}
+	if (changed_rows)
+		SC1224_Run(shade, dst, first, last + 1, (size_t)changed_rows * dst_width);
 
 	geo.valid = true;
 	*first_row = first;

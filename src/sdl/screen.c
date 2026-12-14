@@ -25,6 +25,7 @@ const char Screen_fileid[] = "Hatari screen.c";
 #include "configuration.h"
 #include "crt_easymode.h"
 #include "crt_hyllian.h"
+#include "crt_sc1224.h"
 #include "control.h"
 #include "conv_gen.h"
 #include "conv_st.h"
@@ -91,7 +92,7 @@ static bool Screen_CrtActive(void)
 	        ConfigureParams.Screen.nMonitorType == MONITOR_TYPE_TV);
 }
 
-static CRTSHADER Screen_GetCrtShader(void)
+static int Screen_GetCrtShader(void)
 {
 	/* Hyllian is the default for every Falcon port.  EasyMode remains an
 	 * explicit opt-in for users who prefer its lighter 15 kHz presentation;
@@ -152,9 +153,17 @@ static void Screen_CrtUploadRows(int top, int bottom)
 {
 	SDL_Rect rect = { 0, top, sdlCrtWidth, bottom - top };
 
-	if (bottom > top)
-		SDL_UpdateTexture(sdlTexture, &rect, sdlCrtPixels + (size_t)top * sdlCrtWidth,
-		                  sdlCrtWidth * (int)sizeof(uint32_t));
+	if (bottom > top) {
+		int rc = SDL_UpdateTexture(sdlTexture, &rect, sdlCrtPixels + (size_t)top * sdlCrtWidth,
+		                           sdlCrtWidth * (int)sizeof(uint32_t));
+		/* The next frame must retry even when the source has not changed. */
+#if ENABLE_SDL3
+		if (!rc)
+#else
+		if (rc < 0)
+#endif
+			Screen_CrtInvalidate();
+	}
 }
 
 /* Whether the status bar rows of screen differ from the ones last scaled;
@@ -634,6 +643,10 @@ void Screen_SetTextureScale(int width, int height, int win_width, int win_height
 		sdlCrtWidth = texture_width;
 		sdlCrtHeight = texture_height;
 		sdlCrtShader = crt_shader;
+		if (crt_shader >= 0)
+			Log_Printf(LOG_DEBUG, "CRT %s output %dx%d",
+			           crt_shader == CRT_SHADER_HYLLIAN ? "Hyllian" : "EasyMode",
+			           crt_width, crt_height);
 		/* A new texture and buffer: everything is drawn again. */
 		Screen_CrtInvalidate();
 
@@ -1014,6 +1027,7 @@ void Screen_Init(void)
  */
 void Screen_UnInit(void)
 {
+	SC1224_Shutdown();
 	SDLGui_UnInit();
 
 	Screen_FreeSDL2Resources();

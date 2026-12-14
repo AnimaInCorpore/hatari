@@ -4,6 +4,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 #define SC1224_WEIGHT_BITS  14      /* horizontal kernel weights */
 #define SC1224_MASK_BITS    12      /* mask transmission: 1 << 12 = all */
@@ -41,5 +42,12 @@ void SC1224_Free(sc1224_t *g);
  * every output column. */
 void SC1224_FilterLine(const sc1224_t *g, sc1224_px_t *out,
                        const uint16_t *lin, const uint32_t *seen);
+
+/* Worker IDs index private line buffers. Both passes complete before
+ * returning. Only the caller interacts with the SDL renderer. */
+#define SC1224_THREADS 8
+typedef void (*sc1224_job_t)(uint32_t *dst, int begin, int end, int id);
+void SC1224_Run(sc1224_job_t job, uint32_t *dst, int begin, int end, size_t pixels);
+void SC1224_Shutdown(void);
 
 #endif

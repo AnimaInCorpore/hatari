@@ -1,0 +1,24 @@
+Software CRT regression test
+============================
+
+In a configured SDL3 build, from the source root, use the directory
+containing config.h for BUILD. For example, in MSYS2 UCRT64 run
+
+    gcc -O3 -Wall -I"$BUILD" -Isrc/sdl tests/crt-bench.c src/sdl/crt_*.c -lSDL3 -o "$BUILD/crt-bench"
+    "$BUILD/crt-bench"
+
+The test compares incremental updates against a forced full redraw for
+both filters. It prints a pixel fingerprint per case and mean CPU filter
+wall times with every line changing, one line changing and no changes.
+For a serial comparison, compile the same test with -DBASELINE against
+the sources and headers at 2255c473. Compare the "pixels" lines.
+The test excludes SDL texture uploads, presentation and emulation.
+
+The native SDL3 path divides large passes across up to eight logical
+CPUs including the caller. Workers finish reconstruction before any
+output bands read adjoining lines. They sleep between passes and join
+on screen shutdown. SDL2, Emscripten and small updates stay serial.
+The model in src/sdl/crt_sc1224.c follows the Atari SC1224 Version 2
+specifications (https://www.atarimania.com/documents/Atari_SC-1224_Color_Monitor_V2.pdf,
+page 10). Beam spot size and dot shape are approximations. The mask
+fades to its average below the resolution needed to show the pattern.

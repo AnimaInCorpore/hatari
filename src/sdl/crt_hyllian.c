@@ -174,8 +174,8 @@ static bool update_geometry(int dst_width, int dst_height, int src_width,
 	geo.rows = malloc(sizeof(int) * 2 * dst_height);
 	geo.phase = malloc(sizeof(uint16_t) * dst_height);
 	geo.line_px = malloc(sizeof(sc1224_px_t) * (size_t)dst_width * geo.lines);
-	geo.lin = malloc(sizeof(uint16_t) * 3 * geo.columns);
-	geo.seen = malloc(sizeof(uint32_t) * (size_t)geo.columns * geo.lines);
+	geo.lin = malloc(sizeof(uint16_t) * 3 * geo.columns * SC1224_THREADS);
+	geo.seen = calloc((size_t)geo.columns * geo.lines, sizeof(uint32_t));
 	geo.dirty = malloc(geo.lines);
 	if (!geo.rows || !geo.phase || !geo.line_px || !geo.lin || !geo.seen ||
 	    !geo.dirty ||
@@ -218,9 +218,8 @@ static bool update_geometry(int dst_width, int dst_height, int src_width,
 
 /* One video line in linear light through the monitor at every output
  * column, with its beam table index. */
-static void reconstruct_line(sc1224_px_t *out, const uint32_t *seen)
+static void reconstruct_line(sc1224_px_t *out, const uint32_t *seen, uint16_t *lin)
 {
-	uint16_t *lin = geo.lin;
 	int x;
 
 	for (x = 0; x < geo.columns; ++x) {
@@ -292,6 +291,42 @@ void CRT_Hyllian_Invalidate(void)
 	geo.valid = false;
 }
 
+static void reconstruct(uint32_t *unused, int begin, int end, int id)
+{
+	uint16_t *lin = geo.lin + (size_t)id * 3 * geo.columns;
+
+	for (int line = begin; line < end; ++line) {
+		if (geo.dirty[line])
+			reconstruct_line(geo.line_px + (size_t)line * geo.dst_width,
+			                 geo.seen + (size_t)line * geo.columns, lin);
+	}
+}
+
+static void shade(uint32_t *dst, int begin, int end, int id)
+{
+	const int dst_width = geo.dst_width;
+	int y;
+	const bool scanlines = geo.scans_per_line > 0;
+
+	for (y = begin; y < end; ++y) {
+		const int line0 = geo.rows[y * 2], line1 = geo.rows[y * 2 + 1];
+		const sc1224_px_t *p0 = geo.line_px + (size_t)line0 * dst_width;
+		const sc1224_px_t *p1 = geo.line_px + (size_t)line1 * dst_width;
+		const uint16_t (*mask)[4] = geo.crt.mask[geo.crt.mask_y[y]];
+		uint32_t *out = dst + (size_t)y * dst_width;
+
+		if (!geo.dirty[line0] && !geo.dirty[line1])
+			continue;
+
+		if (scanlines)
+			beam_row(out, p0, p1, beam[geo.phase[y]],
+			         beam[BEAM_PHASES - geo.phase[y]], mask, dst_width);
+		else
+			flat_row(out, geo.phase[y] >= BEAM_PHASES / 2 ? p1 : p0,
+			         mask, dst_width);
+	}
+}
+
 int CRT_Hyllian_Process(uint32_t *dst, int dst_width, int dst_height,
                         const uint32_t *src, int src_width, int src_height,
                         int src_pitch, int zoom_x, int zoom_y,
@@ -300,6 +335,7 @@ int CRT_Hyllian_Process(uint32_t *dst, int dst_width, int dst_height,
 {
 	bool scanlines;
 	int x, y, line, first = -1, last = -1;
+	int changed_lines = 0, changed_rows = 0;
 
 	*first_row = *last_row = -1;
 	if (dst_width < 1 || dst_height < 1)
@@ -336,29 +372,22 @@ int CRT_Hyllian_Process(uint32_t *dst, int dst_width, int dst_height,
 		}
 		geo.dirty[line] = changed;
 		if (changed)
-			reconstruct_line(geo.line_px + (size_t)line * dst_width, seen);
+			++changed_lines;
 	}
 
+	if (!changed_lines)
+		return 0;
+	SC1224_Run(reconstruct, NULL, 0, geo.lines, (size_t)changed_lines * dst_width);
 	for (y = 0; y < dst_height; ++y) {
-		const int line0 = geo.rows[y * 2], line1 = geo.rows[y * 2 + 1];
-		const sc1224_px_t *p0 = geo.line_px + (size_t)line0 * dst_width;
-		const sc1224_px_t *p1 = geo.line_px + (size_t)line1 * dst_width;
-		const uint16_t (*mask)[4] = geo.crt.mask[geo.crt.mask_y[y]];
-		uint32_t *out = dst + (size_t)y * dst_width;
-
-		if (geo.valid && !geo.dirty[line0] && !geo.dirty[line1])
-			continue;
-		if (first < 0)
-			first = y;
-		last = y;
-
-		if (scanlines)
-			beam_row(out, p0, p1, beam[geo.phase[y]],
-			         beam[BEAM_PHASES - geo.phase[y]], mask, dst_width);
-		else
-			flat_row(out, geo.phase[y] >= BEAM_PHASES / 2 ? p1 : p0,
-			         mask, dst_width);
+		if (geo.dirty[geo.rows[2 * y]] || geo.dirty[geo.rows[2 * y + 1]]) {
+			if (first < 0)
+				first = y;
+			last = y;
+			++changed_rows;
+		}
 	}
+	if (changed_rows)
+		SC1224_Run(shade, dst, first, last + 1, (size_t)changed_rows * dst_width);
 
 	geo.valid = true;
 	*first_row = first;
