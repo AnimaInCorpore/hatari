@@ -21,6 +21,7 @@
 #include "avi_record.h"
 #include "configuration.h"
 #include "dialog.h"
+#include "fixedclock.h"
 #include "m68000.h"
 #include "memorySnapShot.h"
 #include "options.h"
@@ -122,8 +123,9 @@ void Main_ApplyStartupOptions(void)
  */
 int main(int argc, char *argv[])
 {
-	/* Generate random seed */
-	Hatari_srand(time(NULL));
+	/* Generate random seed (from the host's time, unless HATARI_FIXED_CLOCK
+	 * or HATARI_RAND_SEED is set) */
+	Hatari_srand(FixedClock_GetRandSeed());
 
 	Main_Init(argc, argv);
 

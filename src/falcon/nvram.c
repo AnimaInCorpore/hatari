@@ -116,6 +116,7 @@ const char NvRam_fileid[] = "Hatari nvram.c";
 #include "video.h"
 #include "mfp.h"
 #include "clocks_timings.h"
+#include "fixedclock.h"
 
 // Defs for NVRAM control register A (10) bits (read/write, except UIP)
 #define REG_BIT_UIP 0x80	/* update-in-progress */
@@ -534,8 +535,7 @@ void NvRam_Init ( void )
 	year_offset = 68;
 	if (ConfigureParams.System.nRtcYear)
 	{
-		time_t ticks = time(NULL);
-		int year = 1900 + localtime(&ticks)->tm_year;
+		int year = 1900 + getHostLocalTime()->tm_year;
 		year_offset += year - ConfigureParams.System.nRtcYear;
 	}
 
@@ -808,13 +808,19 @@ static void NvRam_Set_Periodic_Timer_Int ( uint8_t reg_a_value )
  * Return a pointer to a "struct tm" containing the local time from the
  * PC host used to run Hatari.
  * This is used to init the RTC to a valid date/time when emulation is started
+ *
+ * With HATARI_FIXED_CLOCK it is the fixed clock's time instead, see fixedclock.c
  */
 
 static struct tm* getHostLocalTime(void)
 {
 	static struct tm host_local_time;
+	time_t tim;
 
-	time_t tim = time(NULL);
+	if ( FixedClock_Enabled() )
+		return FixedClock_GetTime();
+
+	tim = time(NULL);
 	host_local_time = *localtime(&tim);
 
 	return &host_local_time;

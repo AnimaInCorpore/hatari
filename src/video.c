@@ -439,6 +439,7 @@ const char Video_fileid[] = "Hatari video.c";
 #include "cycles.h"
 #include "endianswap.h"
 #include "fdc.h"
+#include "fixedclock.h"
 #include "cycInt.h"
 #include "ioMem.h"
 #include "keymap.h"
@@ -5109,6 +5110,8 @@ void Video_InterruptHandler_VBL ( void )
 	IKBD_UpdateClockOnVBL ();
 	/* Update the MC146818/nvram internal clock */
 	NvRam_Clock_Update ();
+	/* Update the clock that replaces the host's one with HATARI_FIXED_CLOCK */
+	FixedClock_UpdateOnVBL ();
 
 	/* Record video frame is necessary */
 	if ( Avi_AreWeRecording() )

@@ -22,6 +22,7 @@ const char Main_fileid[] = "Hatari main.c";
 #include "joy_ui.h"
 #include "file.h"
 #include "filename.h"
+#include "fixedclock.h"
 #include "floppy.h"
 #include "floppies/ipf.h"
 #include "floppies/stx.h"
@@ -149,6 +150,7 @@ static void Main_InitSubsystems(void)
 		Main_ErrorExit("Logging/tracing initialization failed", NULL, -1);
 	}
 	Log_Printf(LOG_INFO, PROG_NAME ", compiled on:  " __DATE__ ", " __TIME__ "\n");
+	FixedClock_LogInfo();
 
 	if ( IPF_Init() != true )
 	{

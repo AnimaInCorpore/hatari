@@ -24,6 +24,7 @@ set(SOURCES
 	dmaSnd.c
 	event.c
 	fdc.c
+	fixedclock.c
 	floppy.c
 	floppies/ipf_caps.c
 	floppies/ipf_dsk.c

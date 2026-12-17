@@ -48,6 +48,7 @@ const char Gemdos_fileid[] = "Hatari gemdos.c";
 #include "event.h"
 #include "file.h"
 #include "filename.h"
+#include "fixedclock.h"
 #include "floppy.h"
 #include "ide.h"
 #include "inffile.h"
@@ -197,6 +198,10 @@ static void GemDOS_DateTime2Tos(time_t t, DATETIME *DateTime, const char *fname)
 
 	/* localtime takes DST into account */
 	x = localtime(&t);
+
+	/* With HATARI_FIXED_CLOCK no file has the host's date, see fixedclock.c */
+	if (FixedClock_Enabled())
+		x = FixedClock_GetStartTime();
 
 	if (x == NULL)
 	{

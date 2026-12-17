@@ -63,6 +63,7 @@ const char Rtc_fileid[] = "Hatari rtc.c";
 
 #include "main.h"
 #include "configuration.h"
+#include "fixedclock.h"
 #include "ioMem.h"
 #include "rtc.h"
 
@@ -81,6 +82,11 @@ static struct tm* get_localtime(void)
 {
 	/* Get system time */
 	time_t nTimeTicks = time(NULL);
+
+	/* With HATARI_FIXED_CLOCK the host's time is not used, see fixedclock.c */
+	if (FixedClock_Enabled())
+		return FixedClock_GetTime();
+
 	return localtime(&nTimeTicks);
 }
 
