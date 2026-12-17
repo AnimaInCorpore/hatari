@@ -16,6 +16,11 @@ const char FileName_fileid[] = "Hatari filename.c";
 #include "filename.h"
 #include "str.h"
 
+#if HAVE_LIBZ  /* Use a variable so we can disable it for libretro */
+bool has_gz_support = true;
+#else
+bool has_gz_support = false;
+#endif
 
 /**
  * Remove any '/'s from end of filenames, but keeps / intact
@@ -54,18 +59,40 @@ void FileName_AddSlashToEnd(char *pszFileName)
 
 
 /**
- * Does filename's extension match? If so, return TRUE
+ * Does filename's extension match, with optional ".gz" suffix?
+ * If so, return true.
  */
-bool FileName_DoesExtensionMatch(const char *pszFileName, const char *pszExtension)
+bool FileName_DoesExtensionMatchGz(const char *filename, const char *ext, bool allow_gz)
 {
-	if (strlen(pszFileName) < strlen(pszExtension))
+	int fnamelen = strlen(filename);
+	int extlen =  strlen(ext);
+
+	if (fnamelen < extlen)
 		return false;
-	/* Is matching extension? */
-	if (!strcasecmp(&pszFileName[strlen(pszFileName)-strlen(pszExtension)], pszExtension))
+
+	/* Does the extension match? */
+	if (!strcasecmp(&filename[fnamelen - extlen], ext))
 		return true;
+
+	/* Check with additional .gz extension: */
+	if (has_gz_support && allow_gz)
+	{
+		return fnamelen >= extlen + 3
+		       && !memcmp(&filename[fnamelen - 3 - extlen], ext, extlen)
+		       && !memcmp(&filename[fnamelen - 3], ".gz", 3);
+	}
 
 	/* No */
 	return false;
+}
+
+
+/**
+ * Does filename's extension match? If so, return true.
+ */
+bool FileName_DoesExtensionMatch(const char *pszFileName, const char *pszExtension)
+{
+	return FileName_DoesExtensionMatchGz(pszFileName, pszExtension, false);
 }
 
 
@@ -399,7 +426,9 @@ void FileName_MakeAbsolute(char *pFileName)
 	}
 	else
 	{
-		if (!File_GetCWD(pTempName, FILENAME_MAX))
+		/* FileName_AddSlashToEnd needs space for one additional char,
+		 * so use "FILENAME_MAX - 1" for File_GetCWD here: */
+		if (!File_GetCWD(pTempName, FILENAME_MAX - 1))
 		{
 			perror("FileName_MakeAbsolute - getcwd");
 			free(pTempName);

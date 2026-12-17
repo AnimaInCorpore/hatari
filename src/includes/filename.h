@@ -8,8 +8,11 @@
 #ifndef HATARI_FILENAME_H
 #define HATARI_FILENAME_H
 
+extern bool has_gz_support;
+
 void FileName_RemoveSlashes(char *pszFileName);
 void FileName_AddSlashToEnd(char *pszFileName);
+bool FileName_DoesExtensionMatchGz(const char *filename, const char *ext, bool allow_gz);
 bool FileName_DoesExtensionMatch(const char *pszFileName, const char *pszExtension);
 bool FileName_ChangeExtension(const char *Filename_old, const char *Extension_old,
                               char *Filename_new , const char *Extension_new);
