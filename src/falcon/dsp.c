@@ -59,6 +59,7 @@ static const char* x_ext_memory_addr_name[] = {
 };
 
 static int32_t save_cycles;
+static int dsp_clock_carry;	/* half a DSP clock left over with a 32 MHz cpu, see DSP_Run() */
 
 /* PC-range cycle profiler. MEASUREMENT INSTRUMENT -- see hatari.md.
  * HATARI_DSP_PCPROF="lo-hi,lo-hi,..." (hex P addresses, inclusive, up to 24
@@ -324,6 +325,7 @@ void DSP_Init(void)
 	dsp_core_init(DSP_TriggerHostInterrupt);
 	dsp56k_init_cpu();
 	save_cycles = 0;
+	dsp_clock_carry = 0;
 #endif
 }
 
@@ -349,6 +351,7 @@ void DSP_Reset(void)
 	dsp_core_reset();
 	DSP_TriggerHostInterrupt ( 0 );				/* Clear HREQ */
 	save_cycles = 0;
+	dsp_clock_carry = 0;
 #endif
 }
 
@@ -413,6 +416,24 @@ void DSP_Run(int nHostCycles)
 	 * cpu clock instead of 2, ie 32 MIPS instead of the Falcon's 16 : DSPBench
 	 * v3.0b measured exactly 200 % of a real Falcon on all 4 of its ALU/SRAM
 	 * tests, in every P/X/Y internal-external combination. */
+
+	/* That ratio is the Falcon's own : 2 DSP clocks for a clock of its 16 MHz
+	 * cpu. A cpu clock lasts half as long with --cpuclock 32 and twice as
+	 * long with the 68030 at 8 MHz ($ff8007 bit 0 clear), and the DSP's
+	 * oscillator is the board's, like the codec's and the Videl's (crossbar.c
+	 * and videl.c use CPU_Freq_Emul to stay in real time). Without this the
+	 * DSP ran at 64 MHz against the sound with a 32 MHz cpu and at 16 MHz with
+	 * an 8 MHz one : a render that takes 244 SSI words of a 1024 word period
+	 * at 16 MHz took 121 and 493. */
+	if ( nCpuFreqShift == 2 )
+	{
+		nHostCycles += dsp_clock_carry;
+		dsp_clock_carry = nHostCycles & 1;
+		nHostCycles >>= 1;
+	}
+	else if ( nCpuFreqShift == 0 )
+		nHostCycles <<= 1;
+
 	save_cycles += nHostCycles;
 
 	if (dsp_core.running == 0)
