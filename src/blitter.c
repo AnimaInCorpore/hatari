@@ -1005,7 +1005,7 @@ static void Blitter_Step(void)
 
 /*-----------------------------------------------------------------------*/
 /*
- * 68020/68030 in cycle exact mode without MMU : cpu running in parallel to the blitter
+ * 68020/68030 in cycle exact mode : cpu running in parallel to the blitter
  *
  * The blitter takes the bus, not the cpu's clock : a 68030 goes on with what it
  * needs no bus for (instructions fetched from its cache, working on registers,
@@ -1020,8 +1020,9 @@ static void Blitter_Step(void)
  *   instruction's cycle count ('currcycle') at once, so the access is placed on
  *   the bus (contention, alignment) at the time the blitter released it plus what
  *   the cpu did after, not later.
- * - Not with a MMU : m68k_run_mmu030 and the MMU memory functions are not hooked,
- *   so no credit is given there (all cycles are counted as before).
+ * - Also with the 68030's MMU (m68k_run_mmu030) : its data accesses, table walks
+ *   and instruction fetches reach the bus through the same start_020_cycle(), which
+ *   ends the credit. Not with the 68040/68060 MMU, whose loops are not hooked.
  * - Limit : interrupts raised by events during the transfer are taken right after
  *   it, before the cpu work that ran in parallel is executed (and its credit is
  *   then lost at the exception's stack writes). A real cpu would have been part
@@ -1053,7 +1054,7 @@ static void	Blitter_CPU030_SetParallel ( int cycles )
 		Blitter_CPU030_Disabled = ( getenv ( "HATARI_BLITTER_NO_CPU_OVERLAP" ) != NULL ) ? 1 : 0;
 
 	if ( Blitter_CPU030_Disabled || !CpuRunCycleExact || ( currprefs.cpu_model < 68020 )
-	  || currprefs.mmu_model || ( cycles <= 0 ) )
+	  || ( currprefs.mmu_model && currprefs.cpu_model != 68030 ) || ( cycles <= 0 ) )
 		return;
 
 	Blitter_CPU030_ParallelCycles = cycles;

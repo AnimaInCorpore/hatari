@@ -6781,6 +6781,15 @@ insretry:
 
 					regs.instruction_cnt++;
 					regs.ipl[0] = regs.ipl_pin;
+#ifdef WINUAE_FOR_HATARI
+					/* the cpu is still running beside the Blitter, ahead of a
+					 * pending interrupt: take the interrupt once its credit is
+					 * used (as in m68k_run_2ce) */
+					if ( Blitter_CPU030_ParallelCycles && Blitter_CPU030_HoldInt()
+					    && ( regs.spcflags & ~( SPCFLAG_INT | SPCFLAG_DOINT | SPCFLAG_MFP ) ) == 0 )
+						;
+					else
+#endif
 					if (regs.spcflags || time_for_interrupt ()) {
 						if (do_specialties(0)) {
 							STOPTRY;
@@ -6845,7 +6854,10 @@ insretry:
 			 * (f030probe: a fault round trip is 788 cycles on a Falcon,
 			 * Hatari charged 119; 2026-11-24) */
 			if (currprefs.cpu_cycle_exact) {
-				M68000_AddCycles_CE ( currcycle * 2 / CYCLE_UNIT );
+				int fault_cycles = currcycle * 2 / CYCLE_UNIT;
+				if ( Blitter_CPU030_Active )
+					fault_cycles = Blitter_CPU030_InstrEnd ( fault_cycles );
+				M68000_AddCycles_CE ( fault_cycles );
 				currcycle = 0;
 			}
 #endif
