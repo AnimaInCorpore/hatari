@@ -193,7 +193,7 @@ static void bus_init(void)
 		   bx_st8[BX_LW]);
 }
 
-enum { K_NONE, K_PLAIN, K_BCC, K_DBCC };
+enum { K_NONE, K_PLAIN, K_BCC, K_DBCC, K_RTE, K_RTS };
 
 struct t030 {
 	uae_s8 kind;
@@ -207,7 +207,24 @@ static struct t030 *model;
 static int tail_prev;			/* clocks */
 static int wait_read, wait_write, wait_last_write;
 static bool wrote;
-static int trace_opcode = -1, trace_left;	/* HATARI_CPU030_TIMING_TRACE=opcode,count */
+static int trace_opcode = -1, trace_left;	/* HATARI_CPU030_TIMING_TRACE=opcode,count (10000: exceptions) */
+
+/* Exceptions, RTE and RTS (MC68030UM 11.6.16-11.6.18).  The manual's times
+ * assume two-clock accesses: take those out, and add what each access took on
+ * the bus model.  A read the data cache serves takes ex_hit clocks, an
+ * instruction fetch after the change of flow its time less the clock it takes
+ * from the cache.
+ * Three times are fitted to f030probe section 2, each Falcon run's own program
+ * at that run's load address (2026-12-23): the MFP's acknowledge cycle, a zero
+ * divide (not in the manual) and TRAP #n (8 internal clocks in the manual).
+ * HATARI_F030_EXC=off gives the padding back to the bare core, =a,b,c,d refits
+ * ex_hit, ex_mfp, ex_div0 and ex_trap. */
+static int n_read, clk_read, clk_write, n_fetch, clk_fetch;	/* bus accesses of this instruction */
+static bool ex_on = true;
+static int ex_hit = 1, ex_mfp = 16, ex_div0 = 19, ex_trap = 11;
+static bool ex_done;			/* the instruction ended in an exception, already timed */
+static int ex_iack;
+static evt_t ex_start, ex_flushed;
 
 /* Per-mode (h, t, c) triples, indexed by amodes. */
 struct htc { int h, t, c, oph; };
@@ -323,6 +340,20 @@ static void build_model(void)
 		case i_DBcc:
 			t->kind = K_DBCC;
 			continue;
+		case i_RTE:
+			t->kind = ex_on ? K_RTE : K_PLAIN;	/* (table68k has a tail of 9 for it, the manual 0) */
+			t->op_h = 1; t->op_t = ex_on ? 0 : 9; t->op_c = 18;
+			continue;
+		case i_RTS:
+			t->kind = ex_on ? K_RTS : K_PLAIN;
+			t->op_h = 1; t->op_c = 9;
+			continue;
+		case i_TRAPV:				/* not taken; not in table68k */
+			if (ex_on) {
+				t->kind = K_PLAIN;
+				t->op_h = t->op_c = 4;
+			}
+			continue;
 		case i_MOVE:
 		case i_MOVEA:
 			/* MOVEQ is MOVE.L with a quick immediate: the manual's
@@ -398,13 +429,17 @@ void cpu030t_init(void)
 			Log_Printf(LOG_WARN, "HATARI_CPU030_TIMING=manual needs a 68030 in cycle-exact mode; ignored\n");
 		return;
 	}
+	env = getenv("HATARI_F030_EXC");
+	ex_on = !(env && strcmp(env, "off") == 0);
+	if (env && ex_on)
+		sscanf(env, "%d,%d,%d,%d", &ex_hit, &ex_mfp, &ex_div0, &ex_trap);
 	if (!model)
 		build_model();
 	if (!model)
 		return;
 	tail_prev = 0;
-	wait_read = wait_write = wait_last_write = 0;
-	wrote = false;
+	cpu030t_abort();
+	ex_done = false;
 	env = getenv("HATARI_CPU030_TIMING_TRACE");
 	if (env && sscanf(env, "%x,%d", &trace_opcode, &trace_left) != 2)
 		trace_opcode = -1;
@@ -438,22 +473,107 @@ void cpu030t_access(uaecptr addr, evt_t start, evt_t end, bool write)
 	if (w < 0)
 		w = 0;
 	if (write) {
+		clk_write += w + 2;
 		wait_write += w;
 		wait_last_write = w;
 		wrote = true;
 	} else {
+		n_read++;
+		clk_read += w + 2;
 		wait_read += w;
 	}
+}
+
+/* An instruction fetch that missed the cache. */
+void cpu030t_fetch(evt_t start, evt_t end)
+{
+	n_fetch++;
+	clk_fetch += (int)((end - start) / cpucycleunit);
+}
+
+static void clear_accesses(void)
+{
+	wait_read = wait_write = wait_last_write = 0;
+	n_read = clk_read = clk_write = n_fetch = clk_fetch = 0;
+	wrote = false;
+	io_touched = false;
 }
 
 /* An instruction an MMU fault cut short: its accesses do not carry into the
  * exception handler's first instruction, and nothing overlaps across it. */
 void cpu030t_abort(void)
 {
-	wait_read = wait_write = wait_last_write = 0;
-	wrote = false;
-	io_touched = false;
+	clear_accesses();
 	tail_prev = 0;
+}
+
+/* Exception processing, from ExceptionX().  An interrupt starts its own time;
+ * a trap is part of the instruction that caused it. */
+void cpu030t_exception_begin(int nr)
+{
+	bool interrupt = nr >= 24 && nr < 32;
+
+	ex_start = interrupt ? currcycle : 0;
+	ex_flushed = 0;
+	ex_iack = 2;
+}
+
+/* iack_cycle() moves the cycles so far to Hatari's clock */
+void cpu030t_exception_flushed(evt_t cycles)
+{
+	ex_flushed += cycles;
+}
+
+void cpu030t_iack_mfp(void)
+{
+	ex_iack = ex_mfp;
+}
+
+void cpu030t_exception_end(int nr)
+{
+	int clk, target, elapsed;
+
+	if (!ex_on)
+		return;
+	if (nr == 2 || nr == 3) {
+		/* bus and address errors: the bus time only.  The MMU's faults
+		 * are fitted as they are (mmu030_faultb_clocks) */
+		if (!currprefs.mmu_model) {
+			cpu030t_abort();
+			ex_done = true;
+		}
+		return;
+	}
+	/* internal clocks: the manual's time less two per access it lists */
+	if (nr >= 24 && nr < 32)
+		clk = 23 - 2 * (2 + 4) + ex_iack;	/* the vector and the acknowledge are its reads */
+	else if (nr == 5)
+		clk = ex_div0;				/* (not in the manual) */
+	else if (nr == 6)
+		clk = 28 - 2 * (1 + 4);			/* CHK */
+	else if (nr == 7 || nr == 9)
+		clk = 22 - 2 * (1 + 5);			/* TRAPV, TRAPcc, trace */
+	else if (nr >= 32 && nr < 48)
+		clk = ex_trap;				/* TRAP #n */
+	else
+		clk = 18 - 2 * (1 + 4);			/* illegal, line A/F, privilege */
+	target = clk + clk_read + (n_read ? 0 : ex_hit) + clk_write + clk_fetch - n_fetch;
+	elapsed = (int)((ex_flushed + currcycle - ex_start) / cpucycleunit);
+	if (trace_opcode == 0x10000 && trace_left > 0) {
+		trace_left--;
+		fprintf(stderr, "cpu030t exception %d target=%d elapsed=%d reads=%d (%d) writes=(%d) fetches=%d (%d)\n",
+			nr, target, elapsed, n_read, clk_read, clk_write, n_fetch, clk_fetch);
+	}
+	if (target > elapsed)
+		currcycle += (evt_t)(target - elapsed) * cpucycleunit;
+	cpu030t_abort();
+	ex_done = true;
+}
+
+/* The CPU loop has booked an exception taken between two instructions. */
+void cpu030t_exception_booked(void)
+{
+	ex_done = false;
 }
 
 void cpu030t_instruction_end(uae_u16 opcode, uaecptr instruction_pc)
@@ -461,6 +581,10 @@ void cpu030t_instruction_end(uae_u16 opcode, uaecptr instruction_pc)
 	const struct t030 *t = &model[opcode];
 	int cc, head, tail, target, elapsed;
 
+	if (ex_done) {
+		ex_done = false;
+		goto done;
+	}
 	if (io_touched) {
 		tail_prev = 0;
 		goto done;
@@ -485,6 +609,21 @@ void cpu030t_instruction_end(uae_u16 opcode, uaecptr instruction_pc)
 		tail = 0;
 		break;
 	}
+	case K_RTE:
+		/* four reads: SR, the PC across two long words, the format word */
+		cc = 18 - 2 * 4 + clk_read + (n_read < 4 ? 4 - n_read : 0) * ex_hit + clk_fetch - n_fetch;
+		head = 1;
+		tail = 0;
+		break;
+	case K_RTS:
+		/* One read, the return address.  From the data cache it needs no
+		 * bus, so the write before it (JSR's push) finishes beside it:
+		 * jsr (a1) + rts takes 15.6 clocks on a Falcon, 22 with the
+		 * manual's head of 1 (f030probe exc.jsr_rts, 2026-11-23). */
+		cc = 9 - 2 + (n_read ? clk_read : ex_hit);
+		head = n_read ? 1 : cc - 1;
+		tail = 0;
+		break;
 	case K_PLAIN: {
 		int ea_t = t->ea_t + (t->ea_read ? wait_read : 0);
 		int ov = t->op_h < ea_t ? t->op_h : ea_t;
@@ -511,7 +650,5 @@ void cpu030t_instruction_end(uae_u16 opcode, uaecptr instruction_pc)
 		currcycle += (evt_t)(target - elapsed) * cpucycleunit;
 	tail_prev = tail;
 done:
-	wait_read = wait_write = wait_last_write = 0;
-	wrote = false;
-	io_touched = false;
+	clear_accesses();
 }

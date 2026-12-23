@@ -2886,6 +2886,41 @@ Interrupt:
 
 */
 
+#ifdef WINUAE_FOR_HATARI
+/* The MC68030 manual's timing model is in use (its flag outlives a switch to another cpu) */
+#define CPU030T_ACTIVE	( cpu030t_enabled && currprefs.cpu_model == 68030 && currprefs.cpu_cycle_exact )
+
+/* Cycles of an exception that iack_cycle() has already added to the clock, for the DSP */
+static int Exception_FlushedCycles;
+
+static void Exception_FlushCycles_CE(void)
+{
+	int cycles = currcycle * 2 / CYCLE_UNIT;
+
+	M68000_AddCycles_CE ( cycles );
+	/* only m68k_run_2ce() and m68k_run_mmu030() collect them */
+	if ( currprefs.cpu_model == 68020 || currprefs.cpu_model == 68030 )
+		Exception_FlushedCycles += cycles;
+	cpu030t_exception_flushed ( currcycle );
+	currcycle = 0;
+}
+
+/* An exception taken between two instructions (interrupt, bus error, trace) in a cycle
+ * exact loop: count its cycles before the next instruction starts with currcycle = 0.
+ * Without this the stack frame, the vector and the refill of an interrupt took no time.
+ * Return the cycles for the DSP */
+static int Exception_BookCycles_CE(void)
+{
+	int cycles;
+
+	Exception_FlushCycles_CE ();
+	cycles = Exception_FlushedCycles;
+	Exception_FlushedCycles = 0;
+	cpu030t_exception_booked ();
+	return cycles;
+}
+#endif
+
 static int iack_cycle(int nr)
 {
 	int vector = nr;
@@ -2905,6 +2940,15 @@ static int iack_cycle(int nr)
 #else
 	int e_cycles;
 	int cycle_exact = currprefs.cpu_cycle_exact && !currprefs.mmu_model;	// TODO/CHECK HATARI : use CpuRunCycleExact instead ?
+
+	if ( CPU030T_ACTIVE )
+	{
+		/* m68k_run_mmu030() counts like m68k_run_2ce() */
+		cycle_exact = 1;
+		/* The acknowledge needs the bus, wait for the Blitter to release it */
+		if ( Blitter_CPU030_ParallelCycles )
+			Blitter_CPU030_BusAccess ();
+	}
 
 	/*
 	 * Pending bits / vector number can change before the start of the IACK sequence :
@@ -2936,8 +2980,7 @@ static int iack_cycle(int nr)
 			{
 				/* In CE mode, the cycles before reaching IACK are already counted, no need to call x_do_cycles() */
 				/* Flush all CE cycles so far to update PendingInterruptCount */
-				M68000_AddCycles_CE ( currcycle * 2 / CYCLE_UNIT );
-				currcycle=0;
+				Exception_FlushCycles_CE ();
 			}
 			else
 				M68000_AddCycles ( CPU_IACK_CYCLES_START );	/* This will be compensated in add_approximate_exception_cycles() */
@@ -2952,6 +2995,7 @@ static int iack_cycle(int nr)
 				x_do_cycles ( CPU_IACK_CYCLES_MFP_CE * cpucycleunit );
 			else
 				M68000_AddCycles ( CPU_IACK_CYCLES_MFP );
+			cpu030t_iack_mfp();
 			CPU_IACK = false;
 		}
 
@@ -2975,8 +3019,7 @@ static int iack_cycle(int nr)
 		{
 			/* In CE mode, the cycles before reaching IACK are already counted, no need to call x_do_cycles() */
 			/* Flush all CE cycles so far before calling M68000_WaitEClock() */
-			M68000_AddCycles_CE ( currcycle * 2 / CYCLE_UNIT );
-			currcycle = 0;
+			Exception_FlushCycles_CE ();
 		}
 		else
 			M68000_AddCycles ( CPU_IACK_CYCLES_START );
@@ -2996,8 +3039,7 @@ static int iack_cycle(int nr)
 		{
 			x_do_cycles ( e_cycles * cpucycleunit );
 			/* Flush all CE cycles so far to update PendingInterruptCount */
-			M68000_AddCycles_CE ( currcycle * 2 / CYCLE_UNIT );
-			currcycle = 0;
+			Exception_FlushCycles_CE ();
 		}
 		else
 			M68000_AddCycles ( e_cycles );
@@ -3875,6 +3917,8 @@ static void ExceptionX (int nr, uaecptr address, uaecptr oldpc)
 			regs.buscr &= 0xa0000000;
 			regs.buscr |= regs.buscr >> 1;
 		}
+		if (CPU030T_ACTIVE)
+			cpu030t_exception_begin(nr);
 		if (currprefs.mmu_model) {
 			if (currprefs.cpu_model == 68030)
 				Exception_mmu030(nr, m68k_getpc());
@@ -3883,6 +3927,8 @@ static void ExceptionX (int nr, uaecptr address, uaecptr oldpc)
 		} else {
 			Exception_normal(nr);
 		}
+		if (CPU030T_ACTIVE)
+			cpu030t_exception_end(nr);
 	}
 	regs.exception = 0;
 	if (cpu_tracer) {
@@ -6795,6 +6841,10 @@ insretry:
 							STOPTRY;
 							return;
 						}
+#ifdef WINUAE_FOR_HATARI
+						if (currcycle || Exception_FlushedCycles)
+							dsp_cycles += 2 * Exception_BookCycles_CE();
+#endif
 					}
 
 #ifdef WINUAE_FOR_HATARI
@@ -7249,6 +7299,10 @@ fprintf ( stderr , "cache valid %d tag1 %x lws1 %x ctag %x data %x mem=%x\n" , c
 				if (r->spcflags || regs.ipl[0] > 0) {
 					if (do_specialties (0))
 						exit = true;
+#ifdef WINUAE_FOR_HATARI
+					if (currcycle || Exception_FlushedCycles)
+						dsp_cycles += 2 * Exception_BookCycles_CE();
+#endif
 				}
 #ifdef WINUAE_FOR_HATARI
 			held:
@@ -7276,6 +7330,14 @@ fprintf ( stderr , "cache valid %d tag1 %x lws1 %x ctag %x data %x mem=%x\n" , c
 				if (do_specialties(0))
 					exit = true;
 			}
+#ifdef WINUAE_FOR_HATARI
+			/* the faulting instruction's cycles and the exception's */
+			if (currcycle || Exception_FlushedCycles) {
+				int dsp_cycles = 2 * Exception_BookCycles_CE();
+				if (bDspEnabled)
+					DSP_Run( dsp_cycles );
+			}
+#endif
 		} ENDTRY
 	}
 }
@@ -10135,6 +10197,8 @@ static void fill_icache030(uae_u32 addr)
 			start_020_cycle_prefetch(false);
 			data = icache_fetch(addr);
 			end_020_cycle_prefetch(false);
+			if (cpu030t_enabled)
+				cpu030t_fetch(regs.ce020startcycle, regs.ce020endcycle);
 		} else {
 			data = icache_fetch(addr);
 		}

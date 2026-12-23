@@ -54,5 +54,11 @@ void cpu030t_init(void);
 void cpu030t_access(uaecptr addr, evt_t start, evt_t end, bool write);
 void cpu030t_instruction_end(uae_u16 opcode, uaecptr instruction_pc);
 void cpu030t_abort(void);
+void cpu030t_fetch(evt_t start, evt_t end);
+void cpu030t_exception_begin(int nr);
+void cpu030t_exception_flushed(evt_t cycles);
+void cpu030t_iack_mfp(void);
+void cpu030t_exception_end(int nr);
+void cpu030t_exception_booked(void);
 
 #endif
