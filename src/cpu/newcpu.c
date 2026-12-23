@@ -9832,7 +9832,7 @@ uae_u32 mem_access_delay_long_read_ce020 (uaecptr addr)
 	CPU030T_BUS_EXTRA(addr, 4, false);
 	end_020_cycle();
 	if (cpu030t_enabled)
-		cpu030t_access(addr, regs.ce020startcycle, regs.ce020endcycle, false);
+		cpu030t_access(addr, 4, regs.ce020startcycle, regs.ce020endcycle, false);
 //fprintf ( stderr , "long read3 ce020 %lu %lu\n" , currcycle / cpucycleunit , currcycle );
 	return v;
 }
@@ -9938,7 +9938,7 @@ uae_u32 mem_access_delay_word_read_ce020 (uaecptr addr)
 	CPU030T_BUS_EXTRA(addr, 2, false);
 	end_020_cycle();
 	if (cpu030t_enabled)
-		cpu030t_access(addr, regs.ce020startcycle, regs.ce020endcycle, false);
+		cpu030t_access(addr, 2, regs.ce020startcycle, regs.ce020endcycle, false);
 	return v;
 }
 
@@ -9965,7 +9965,7 @@ uae_u32 mem_access_delay_byte_read_ce020 (uaecptr addr)
 	CPU030T_BUS_EXTRA(addr, 1, false);
 	end_020_cycle();
 	if (cpu030t_enabled)
-		cpu030t_access(addr, regs.ce020startcycle, regs.ce020endcycle, false);
+		cpu030t_access(addr, 1, regs.ce020startcycle, regs.ce020endcycle, false);
 	return v;
 }
 
@@ -9977,6 +9977,13 @@ void mem_access_delay_byte_write_ce020 (uaecptr addr, uae_u32 v)
 	{
 	case CE_MEMBANK_CHIP16:
 	case CE_MEMBANK_CHIP32:
+		/* a later part of a misaligned write under the MMU: the wait
+		 * between the halves of mem_access_delay_long_write_ce020() */
+		if (cpu030t_split > 1 && ce_banktype[addr >> 16] == CE_MEMBANK_CHIP16) {
+			int lw_ = cpu030t_stram_lw_clocks();
+			if (lw_)
+				x_do_cycles (lw_ * cpucycleunit);
+		}
 		wait_cpu_cycle_write_ce020 (addr, 0, v);
 		break;
 	case CE_MEMBANK_FAST16:
@@ -9991,7 +9998,7 @@ void mem_access_delay_byte_write_ce020 (uaecptr addr, uae_u32 v)
 	CPU030T_BUS_EXTRA(addr, 1, true);
 	end_020_cycle();
 	if (cpu030t_enabled)
-		cpu030t_access(addr, regs.ce020startcycle, regs.ce020endcycle, true);
+		cpu030t_access(addr, 1, regs.ce020startcycle, regs.ce020endcycle, true);
 }
 
 void mem_access_delay_word_write_ce020 (uaecptr addr, uae_u32 v)
@@ -10002,6 +10009,13 @@ void mem_access_delay_word_write_ce020 (uaecptr addr, uae_u32 v)
 	{
 	case CE_MEMBANK_CHIP16:
 	case CE_MEMBANK_CHIP32:
+		/* a later part of a misaligned write under the MMU: the wait
+		 * between the halves of mem_access_delay_long_write_ce020() */
+		if (cpu030t_split > 1 && ce_banktype[addr >> 16] == CE_MEMBANK_CHIP16) {
+			int lw_ = cpu030t_stram_lw_clocks();
+			if (lw_)
+				x_do_cycles (lw_ * cpucycleunit);
+		}
 		if ((addr & 3) == 3) {
 			wait_cpu_cycle_write_ce020 (addr + 0, 0, (v >> 8) & 0xff);
 			wait_cpu_cycle_write_ce020 (addr + 1, 0, (v >> 0) & 0xff);
@@ -10024,7 +10038,7 @@ void mem_access_delay_word_write_ce020 (uaecptr addr, uae_u32 v)
 	CPU030T_BUS_EXTRA(addr, 2, true);
 	end_020_cycle();
 	if (cpu030t_enabled)
-		cpu030t_access(addr, regs.ce020startcycle, regs.ce020endcycle, true);
+		cpu030t_access(addr, 2, regs.ce020startcycle, regs.ce020endcycle, true);
 }
 
 void mem_access_delay_long_write_ce020 (uaecptr addr, uae_u32 v)
@@ -10070,7 +10084,7 @@ void mem_access_delay_long_write_ce020 (uaecptr addr, uae_u32 v)
 	CPU030T_BUS_EXTRA(addr, 4, true);
 	end_020_cycle();
 	if (cpu030t_enabled)
-		cpu030t_access(addr, regs.ce020startcycle, regs.ce020endcycle, true);
+		cpu030t_access(addr, 4, regs.ce020startcycle, regs.ce020endcycle, true);
 }
 
 

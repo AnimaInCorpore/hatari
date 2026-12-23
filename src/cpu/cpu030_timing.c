@@ -64,6 +64,7 @@ static int bx_st8[BX_NCLASS] = { 6, 5, 3, 11 };
 static int bx_acc[BX_NCLASS];
 static int bx_st_pre = 1;
 static int bx_rom_w = 2, bx_rom_l = 4;
+int cpu030t_split;
 int cpu030t_bus_pre;			/* ST-RAM extras go before the bus-slot alignment */
 
 /* DMA sound steals from the 68030's ST-RAM accesses in proportion to its
@@ -129,6 +130,11 @@ int cpu030t_bus_extra(uaecptr addr, int size, bool write)
 
 	if ((addr >> 24) != 0 && (addr >> 24) != 0xff)
 		return 0;			/* TT-RAM and beyond */
+	if (cpu030t_split && size < 4) {
+		if (cpu030t_split > 1)
+			return 0;		/* charged with the first part */
+		size = 4;
+	}
 	a = addr & 0x00ffffff;
 	if (a < STRamEnd) {
 		if (bx_st_pre)
@@ -160,6 +166,11 @@ int cpu030t_bus_pre_extra(uaecptr addr, int size, bool write)
 	if (a >= STRamEnd)
 		return 0;
 	bx_snd_rate = bx_snd_on ? Crossbar_DmaByteRate() : 0;
+	if (cpu030t_split && size < 4) {
+		if (cpu030t_split > 1)
+			return 0;		/* (a write's wait: cpu030t_stram_lw_clocks()) */
+		size = 4;
+	}
 	return bx_st(size, write);
 }
 
@@ -464,12 +475,28 @@ void cpu030t_init(void)
  * clocks per host-port read when padded). */
 static bool io_touched;
 
-void cpu030t_access(uaecptr addr, evt_t start, evt_t end, bool write)
+void cpu030t_access(uaecptr addr, int size, evt_t start, evt_t end, bool write)
 {
-	int w = (int)((end - start) / cpucycleunit) - 2;
+	int clk = (int)((end - start) / cpucycleunit);
+	int w = clk - 2;
 
 	if ((addr & 0x00ff8000) == 0x00ff8000 && (addr >> 24 == 0 || addr >> 24 == 0xff))
 		io_touched = true;
+	if (cpu030t_split && size < 4) {
+		if (cpu030t_split > 1) {
+			/* the operand goes on: all of this is waiting */
+			if (write) {
+				clk_write += clk;
+				wait_write += clk;
+				wait_last_write += clk;
+			} else {
+				clk_read += clk;
+				wait_read += clk;
+			}
+			return;
+		}
+		cpu030t_split = 2;
+	}
 	if (w < 0)
 		w = 0;
 	if (write) {
@@ -504,6 +531,7 @@ static void clear_accesses(void)
 void cpu030t_abort(void)
 {
 	clear_accesses();
+	cpu030t_split = 0;
 	tail_prev = 0;
 }
 

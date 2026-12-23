@@ -27,6 +27,11 @@ extern int cpu030t_stram_long_write;	/* extra clocks between the halves of a lon
  * and per I/O device.  They are CPU clocks: the probe's 8 MHz lines show the
  * same gaps in 8 MHz clocks.  HATARI_F030_BUS=off disables them. */
 extern bool cpu030t_bus_on;
+/* The MMU core sends a misaligned operand to the bus in parts (word + word,
+ * byte + byte, byte + word + byte): 1 before the first part, 2 before a later
+ * one, 0 outside.  The parts are one operand to the model, as in the core
+ * without the MMU. */
+extern int cpu030t_split;
 extern int cpu030t_bus_pre;
 int cpu030t_bus_extra(uaecptr addr, int size, bool write);
 int cpu030t_bus_pre_extra(uaecptr addr, int size, bool write);
@@ -51,7 +56,7 @@ int cpu030t_stram_lw_clocks(void);
 } while (0)
 
 void cpu030t_init(void);
-void cpu030t_access(uaecptr addr, evt_t start, evt_t end, bool write);
+void cpu030t_access(uaecptr addr, int size, evt_t start, evt_t end, bool write);
 void cpu030t_instruction_end(uae_u16 opcode, uaecptr instruction_pc);
 void cpu030t_abort(void);
 void cpu030t_fetch(evt_t start, evt_t end);

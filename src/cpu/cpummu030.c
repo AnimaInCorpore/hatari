@@ -42,6 +42,7 @@
 #include "newcpu.h"
 #include "debug.h"
 #include "cpummu030.h"
+#include "cpu030_timing.h"
 #include "savestate.h"
 
 // Prefetch mode and prefetch bus error: always flush and refill prefetch pipeline
@@ -2629,6 +2630,7 @@ uae_u32 REGPARAM2 mmu030_get_ilong_unaligned(uaecptr addr, uae_u32 fc, int flags
 
 static void unalign_init(uaecptr addr, bool l, bool l2)
 {
+	cpu030t_split = 1;
 	if (l2)
 		mmu030_state[1] |= MMU030_STATEFLAG1_SUBACCESSX;
 	if (l)
@@ -2647,6 +2649,7 @@ static void unalign_set(int state)
 }
 static void unalign_clear(void)
 {
+	cpu030t_split = 0;
 #if MMU030_DEBUG > 1
 	write_log(_T("unalign_clear %08x %08x\n"), mmu030_state[1], mmu030_data_buffer_out);
 #endif
@@ -2842,6 +2845,8 @@ static void mmu030_unaligned_read_continue(uaecptr addr, int fc, unaligned_read_
 {
 	uae_u32 st = mmu030_state[1];
 
+	cpu030t_split = 1;
+
 #if MMUDEBUG
 	write_log(_T("unaligned_read_continue_s: %08x %d %08x %08x\n"), addr, fc, mmu030_data_buffer_out, st);
 #endif
@@ -2921,6 +2926,8 @@ typedef void (*unaligned_write_func)(uaecptr addr, uae_u32 val, uae_u32 fc, int 
 static void mmu030_unaligned_write_continue(uaecptr addr, int fc, unaligned_write_func func)
 {
 	uae_u32 st = mmu030_state[1];
+
+	cpu030t_split = 1;
 
 #if MMUDEBUG
 	write_log(_T("unaligned_write_continue_s: %08x %d %08x %08x\n"), addr, fc, mmu030_data_buffer_out, st);
