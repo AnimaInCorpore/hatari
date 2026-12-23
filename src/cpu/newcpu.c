@@ -9793,6 +9793,27 @@ uae_u32 get_word_020_prefetch (int o)
 	regs.ce020memcycles += get_cycles () - cycs
 #endif
 
+/* A word at an odd address takes two bus cycles on a 16-bit port, not only at
+ * 3 mod 4 as on a 32-bit one, and a long there takes three (MC68030UM table
+ * 7-6; f030probe cache.dc0.rd.w.a1: 12.56 clocks on a Falcon, as a long). */
+STATIC_INLINE bool odd_on_port16 (uaecptr addr)
+{
+	return (addr & 1) && (ce_banktype[addr >> 16] == CE_MEMBANK_CHIP16 || ce_banktype[addr >> 16] == CE_MEMBANK_FAST16);
+}
+
+/* The wait before the next bus cycle of one operand written to the 16-bit
+ * ST-RAM port (cpu030_timing.c, cpu030t_stram_long_write) */
+STATIC_INLINE void stram_write_gap (uaecptr addr)
+{
+	int lw;
+
+	if (ce_banktype[addr >> 16] != CE_MEMBANK_CHIP16)
+		return;
+	lw = cpu030t_stram_lw_clocks();
+	if (lw)
+		x_do_cycles (lw * cpucycleunit);
+}
+
 uae_u32 mem_access_delay_long_read_ce020 (uaecptr addr)
 {
 	uae_u32 v;
@@ -9802,6 +9823,12 @@ uae_u32 mem_access_delay_long_read_ce020 (uaecptr addr)
 	switch (ce_banktype[addr >> 16])
 	{
 	case CE_MEMBANK_CHIP16:
+		if (addr & 1) {
+			v  = wait_cpu_cycle_read_ce020 (addr + 0, 0) << 24;
+			v |= wait_cpu_cycle_read_ce020 (addr + 1, 1) <<  8;
+			v |= wait_cpu_cycle_read_ce020 (addr + 3, 0) <<  0;
+			break;
+		}
 		v  = wait_cpu_cycle_read_ce020 (addr + 0, 1) << 16;
 		v |= wait_cpu_cycle_read_ce020 (addr + 2, 1) <<  0;
 		break;
@@ -9822,7 +9849,7 @@ uae_u32 mem_access_delay_long_read_ce020 (uaecptr addr)
 		break;
 	case CE_MEMBANK_FAST16:
 		v = get_long (addr);
-		do_cycles_ce020_mem (2 * CPU020_MEM_CYCLE, v);
+		do_cycles_ce020_mem (((addr & 1) ? 3 : 2) * CPU020_MEM_CYCLE, v);
 		break;
 	default:
 		v = get_long (addr);
@@ -9910,13 +9937,14 @@ uae_u32 mem_access_delay_wordi_read_ce020 (uaecptr addr)
 uae_u32 mem_access_delay_word_read_ce020 (uaecptr addr)
 {
 	uae_u32 v;
+	int bussize = odd_on_port16(addr) ? 4 : 2;	/* two bus cycles, as a long */
 	start_020_cycle();
-	CPU030T_BUS_PRE(addr, 2, false);
+	CPU030T_BUS_PRE(addr, bussize, false);
 	switch (ce_banktype[addr >> 16])
 	{
 	case CE_MEMBANK_CHIP16:
 	case CE_MEMBANK_CHIP32:
-		if ((addr & 3) == 3) {
+		if ((addr & 3) == 3 || odd_on_port16(addr)) {
 			v  = wait_cpu_cycle_read_ce020 (addr + 0, 0) << 8;
 			v |= wait_cpu_cycle_read_ce020 (addr + 1, 0) << 0;
 		} else {
@@ -9926,7 +9954,7 @@ uae_u32 mem_access_delay_word_read_ce020 (uaecptr addr)
 	case CE_MEMBANK_FAST16:
 	case CE_MEMBANK_FAST32:
 		v = get_word (addr);
-		if ((addr & 3) == 3)
+		if ((addr & 3) == 3 || odd_on_port16(addr))
 			do_cycles_ce020_mem (2 * CPU020_MEM_CYCLE, v);
 		else
 			do_cycles_ce020_mem (1 * CPU020_MEM_CYCLE, v);
@@ -9935,7 +9963,7 @@ uae_u32 mem_access_delay_word_read_ce020 (uaecptr addr)
 		 v = get_word (addr);
 		break;
 	}
-	CPU030T_BUS_EXTRA(addr, 2, false);
+	CPU030T_BUS_EXTRA(addr, bussize, false);
 	end_020_cycle();
 	if (cpu030t_enabled)
 		cpu030t_access(addr, 2, regs.ce020startcycle, regs.ce020endcycle, false);
@@ -9979,11 +10007,8 @@ void mem_access_delay_byte_write_ce020 (uaecptr addr, uae_u32 v)
 	case CE_MEMBANK_CHIP32:
 		/* a later part of a misaligned write under the MMU: the wait
 		 * between the halves of mem_access_delay_long_write_ce020() */
-		if (cpu030t_split > 1 && ce_banktype[addr >> 16] == CE_MEMBANK_CHIP16) {
-			int lw_ = cpu030t_stram_lw_clocks();
-			if (lw_)
-				x_do_cycles (lw_ * cpucycleunit);
-		}
+		if (cpu030t_split > 1)
+			stram_write_gap (addr);
 		wait_cpu_cycle_write_ce020 (addr, 0, v);
 		break;
 	case CE_MEMBANK_FAST16:
@@ -10003,21 +10028,21 @@ void mem_access_delay_byte_write_ce020 (uaecptr addr, uae_u32 v)
 
 void mem_access_delay_word_write_ce020 (uaecptr addr, uae_u32 v)
 {
+	int bussize = odd_on_port16(addr) ? 4 : 2;	/* two bus cycles, as a long */
+
 	start_020_cycle();
-	CPU030T_BUS_PRE(addr, 2, true);
+	CPU030T_BUS_PRE(addr, bussize, true);
 	switch (ce_banktype[addr >> 16])
 	{
 	case CE_MEMBANK_CHIP16:
 	case CE_MEMBANK_CHIP32:
 		/* a later part of a misaligned write under the MMU: the wait
 		 * between the halves of mem_access_delay_long_write_ce020() */
-		if (cpu030t_split > 1 && ce_banktype[addr >> 16] == CE_MEMBANK_CHIP16) {
-			int lw_ = cpu030t_stram_lw_clocks();
-			if (lw_)
-				x_do_cycles (lw_ * cpucycleunit);
-		}
-		if ((addr & 3) == 3) {
+		if (cpu030t_split > 1)
+			stram_write_gap (addr);
+		if ((addr & 3) == 3 || odd_on_port16(addr)) {
 			wait_cpu_cycle_write_ce020 (addr + 0, 0, (v >> 8) & 0xff);
+			stram_write_gap (addr);
 			wait_cpu_cycle_write_ce020 (addr + 1, 0, (v >> 0) & 0xff);
 		} else {
 			wait_cpu_cycle_write_ce020 (addr + 0, 1, v);
@@ -10026,7 +10051,7 @@ void mem_access_delay_word_write_ce020 (uaecptr addr, uae_u32 v)
 	case CE_MEMBANK_FAST16:
 	case CE_MEMBANK_FAST32:
 		put_word (addr, v);
-		if ((addr & 3) == 3)
+		if ((addr & 3) == 3 || odd_on_port16(addr))
 			do_cycles_ce020_mem (2 * CPU020_MEM_CYCLE, v);
 		else
 			do_cycles_ce020_mem (1 * CPU020_MEM_CYCLE, v);
@@ -10035,7 +10060,7 @@ void mem_access_delay_word_write_ce020 (uaecptr addr, uae_u32 v)
 		put_word (addr, v);
 	break;
 	}
-	CPU030T_BUS_EXTRA(addr, 2, true);
+	CPU030T_BUS_EXTRA(addr, bussize, true);
 	end_020_cycle();
 	if (cpu030t_enabled)
 		cpu030t_access(addr, 2, regs.ce020startcycle, regs.ce020endcycle, true);
@@ -10048,14 +10073,16 @@ void mem_access_delay_long_write_ce020 (uaecptr addr, uae_u32 v)
 	switch (ce_banktype[addr >> 16])
 	{
 	case CE_MEMBANK_CHIP16:
-		wait_cpu_cycle_write_ce020 (addr + 0, 1, (v >> 16) & 0xffff);
-		/* The second, bus-sized half of a long write to the 16-bit
-		 * ST-RAM port (cpu030_timing.c, cpu030t_stram_long_write) */
-		{
-			int lw_ = cpu030t_stram_lw_clocks();
-			if (lw_)
-				x_do_cycles (lw_ * cpucycleunit);
+		if (addr & 1) {
+			wait_cpu_cycle_write_ce020 (addr + 0, 0, (v >> 24) & 0xff);
+			stram_write_gap (addr);
+			wait_cpu_cycle_write_ce020 (addr + 1, 1, (v >>  8) & 0xffff);
+			stram_write_gap (addr);
+			wait_cpu_cycle_write_ce020 (addr + 3, 0, (v >>  0) & 0xff);
+			break;
 		}
+		wait_cpu_cycle_write_ce020 (addr + 0, 1, (v >> 16) & 0xffff);
+		stram_write_gap (addr);
 		wait_cpu_cycle_write_ce020 (addr + 2, 1, (v >>  0) & 0xffff);
 		break;
 	case CE_MEMBANK_CHIP32:
@@ -10075,7 +10102,7 @@ void mem_access_delay_long_write_ce020 (uaecptr addr, uae_u32 v)
 		break;
 	case CE_MEMBANK_FAST16:
 		put_long (addr, v);
-		do_cycles_ce020_mem (2 * CPU020_MEM_CYCLE, v);
+		do_cycles_ce020_mem (((addr & 1) ? 3 : 2) * CPU020_MEM_CYCLE, v);
 		break;
 	default:
 		put_long (addr, v);
