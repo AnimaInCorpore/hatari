@@ -41,7 +41,7 @@
 #define SCANLINES_PER_FRAME_50HZ 313    /* Number of scan lines per frame in 50 Hz */
 #define SCANLINES_PER_FRAME_60HZ 263    /* Number of scan lines per frame in 60 Hz */
 #define SCANLINES_PER_FRAME_71HZ 501    /* could also be 500 ? */
-#define MAX_SCANLINES_PER_FRAME  SCANLINES_PER_FRAME_71HZ    /* Max. number of scan lines per frame */
+#define MAX_SCANLINES_PER_FRAME  640    /* Max. number of scan lines per frame (a Falcon's VGA modes have 525) */
 
 /* Cycles per line */
 #define CYCLES_PER_LINE_50HZ  512
@@ -197,6 +197,7 @@ extern void 	Video_Sync_WriteByte(void);
 
 extern int	Video_TimerB_GetPos( int LineNumber );
 
+extern void	Video_InterruptHandler_FalconHBL ( void );
 extern void	Video_InterruptHandler_HBL(void);
 extern void	Video_InterruptHandler_EndLine(void);
 

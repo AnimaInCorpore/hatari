@@ -123,7 +123,7 @@ static struct videl_s videl;
 
 
 /*
- * Per-line Videl state (--videl-raster, RGB/TV monitors, not interlaced).
+ * Per-line Videl state (--videl-raster).
  *
  * Hatari otherwise converts a Falcon frame once, at the VBL, from the base
  * address, so a program that rewrites the video counter ($ff8205/07/09), the
@@ -135,29 +135,63 @@ static struct videl_s videl;
  * (256 in that 384x256 mode), not the ST's 200.
  *
  * Model: the Videl's display lines are VDB..VDE (half lines, as the Videl
- * counts them), placed in Hatari's HBL grid from the VBL, taken to come at
- * the start of vertical sync (VSS): the first line is (VFT+1-VSS+VDB)/2 HBLs
- * after it.  Each source line latches the counter, the fine scroll and (when
- * it changed) the palette at the start of its display, LINE_START_CYCLE_xx
- * in the HBL grid, and the counter steps by line width + line offset (+ one
- * group of planes with a fine scroll).  Register writes first latch the lines
- * whose display has started, with the old values; so a write made before a
- * line starts shows from that line, a later one from the next.  The counter
- * is loaded from the base at the first line unless it was written since the
- * VBL.  Not modelled: a change within a line (the Videl's FIFO), drop-outs
- * from palette writes during the display, interlace, VGA (Hatari's VGA HBL
- * grid is half the real line rate).
+ * counts them), placed in Hatari's HBL grid from the VBL, which comes at the
+ * half line after VSS: Videl_RasterGeometry().  A line's data are fetched in
+ * bursts, the first ones before its display starts (combel.c has the times).
+ * With a line's first burst it latches the counter, the fine scroll and (when
+ * it changed) the palette.  Register writes first latch the lines whose fetch
+ * has started, with the old values; so a write made before that shows from
+ * that line, a later one from the next.
+ *   The counter (FALCREF 2.2 on two Falcons, $ff8209 sampled along lines 100
+ * on and across writes to it): it is the address of the line's first byte
+ * plus what was fetched so far (combel.c), plus 2 while no burst runs.  A write changes
+ * the line's address, also amid the line, and what was fetched stays added.
+ * After the last burst the line's address steps by line width + line offset
+ * (+ one group of planes with a fine scroll).  In the vertical blank it stays
+ * where the last frame left it; the base is loaded with the first line's
+ * first burst, unless the counter was written since the VBL (this exception
+ * is older than those measurements and not among them).
+ *   Line doubling: a source line is shown on scan lines 2k and 2k+1 of the
+ * display and fetched for both.  Timer B counts the first of them only, and the
+ * last scan line of all: 101 events for 200 lines.  The counter goes back to
+ * the line's address after the first and steps on after the second.  Both are
+ * decided at that moment, so a switch amid the frame or the line counts from
+ * there.
+ *   Interlaced: the counter steps by two lines, and the field that starts in
+ * mid-line (every other VBL) begins one line down.  The picture is still
+ * converted once, at the VBL.
+ *   Interrupts: Timer B counts the ends of the display and the HBL ($68) comes
+ * with them, a fixed time after HDE; of the horizontal registers HDE is the
+ * only one that moves the HBL.
+ *   Not modelled: a change within a line (the picture has the address the line
+ * began with), drop-outs from palette writes during the display, a picture
+ * with line doubling in one part of it.
  */
-#define VIDEL_RASTER_MAX_LINES	320		/* >= the lines of the 50 Hz HBL grid */
+/* The HBL and Timer B after HDE, in cycles at 8 MHz.  Calibrated with FALCREF
+ * 2.2's rows "HBL entry": the handler's read of HHC comes 75 to 78 clocks at
+ * 16 MHz after HDE in four modes. */
+#define VIDEL_HBL_AFTER_HDE	5
+
+/* VFC steps so many cycles at 8 MHz after HHC starts again, the VBL comes just
+ * behind (FALCREF 2.2's rows "HBL pend", "VBL pend": 95 to 136 clocks at 16 MHz
+ * in four modes). */
+#define VIDEL_VFC_AFTER_HHC	56
+
+#define VIDEL_RASTER_MAX_LINES	( MAX_SCANLINES_PER_FRAME - 1 )
 
 static struct {
 	int latched;				/* source lines latched in this frame */
-	uint32_t counter;			/* the video counter: the next line's address */
+	int scan;				/* scan lines whose fetch time has come */
+	bool fetching;				/* the last one's bursts are not over */
+	int fetchStart;				/* the first one's time (clocks from the VBL's line) */
+	uint32_t counter;			/* the video counter without them: that line's or the next one's address */
 	bool counterWritten;			/* written since the VBL */
 	bool palDirty;				/* a colour written since the last latch */
-	uint8_t hscroll;			/* the registers as the Videl uses them */
+	uint32_t base;				/* the registers as the Videl uses them: screen base */
+	uint8_t hscroll;
 	uint16_t lineOffset;
 	uint16_t lineWidth;
+	uint16_t mode;				/* VMD */
 	uint8_t falconPal[0x400];
 	uint16_t stPal[16];
 	uint32_t addr[VIDEL_RASTER_MAX_LINES];	/* each line's first byte */
@@ -166,36 +200,100 @@ static struct {
 } vr;
 
 static uint16_t VIDEL_getScreenBpp(void);
+static bool Videl_GetPixelCyclesAndDivider(int *cyc_per_pixel, int *divider);
 
 /* The registers' values from I/O memory (reset, memory snapshot) */
 static void Videl_RasterLoadShadows(void)
 {
 	int i;
 
+	vr.base = Video_GetScreenBaseAddr();
 	vr.hscroll = IoMem_ReadByte(0xff8265);
 	vr.lineOffset = IoMem_ReadWord(0xff820e);
 	vr.lineWidth = IoMem_ReadWord(0xff8210);
+	vr.mode = IoMem_ReadWord(0xff82c2);
 	memcpy(vr.falconPal, &IoMem[0xff9800], sizeof(vr.falconPal));
 	for (i = 0; i < 16; i++)
 		vr.stPal[i] = IoMem_ReadWord(0xff8240 + 2 * i);
 	vr.palDirty = true;
 }
 
-/**
- * The display lines of this frame in Hatari's HBL grid: the first one's HBL,
- * the source lines, the scan lines a source line takes (2: line doubling).
- * false: not handled per line (option off, VGA, mono, interlace, no display).
- */
-static bool Videl_RasterGeometry(int *first, int *lines, int *step)
+/* Is the Videl followed line by line (not: option off, VDI) ? */
+static bool Videl_RasterActive(void)
 {
-	int vft, vss, vdb, vde, vmode, scans, f;
+	return ConfigureParams.Screen.bVidelRaster && !bUseVDIRes && Config_IsMachineFalcon();
+}
 
-	if (!ConfigureParams.Screen.bVidelRaster || bUseVDIRes || !Config_IsMachineFalcon())
+/**
+ * The line grid of a VGA monitor from the Videl's registers: the lines of a
+ * frame and the cycles at 8 MHz each takes, 525 and 255 in TOS's modes.  A logic
+ * analyzer on a Falcon in 640x480 has an HBL (HINT) on each of the 525 and a
+ * display end (DE, Timer B's input) on 480.  Without this Hatari counts pairs of
+ * them, 263 lines at 60 Hz.  false: another monitor, or registers half written.
+ */
+bool VIDEL_GetLineGrid(int *lines, int *cycles)
+{
+	int units = (IoMem_ReadWord(0xff8282) & 0x1ff) + 2;
+	int cycPerPixel, divider;
+	int64_t clocks;
+
+	if (!Videl_RasterActive() || videl.monitor_type != FALCON_MONITOR_VGA
+	    || !Videl_GetPixelCyclesAndDivider(&cycPerPixel, &divider))
 		return false;
-	if (videl.monitor_type != FALCON_MONITOR_RGB && videl.monitor_type != FALCON_MONITOR_TV)
-		return false;
-	vmode = IoMem_ReadWord(0xff82c2);
-	if (vmode & 0x02)			/* interlace */
+	clocks = (int64_t)(MachineClocks.CPU_Freq_Emul >> nCpuFreqShift) * 2 * divider * units;
+	*cycles = (int)((2 * clocks / (IoMem_ReadWord(0xff82c0) & 4 ? 25175000 : 32084988) + 1) / 2);
+	*lines = ((IoMem_ReadWord(0xff82a2) & 0x07ff) + 1) / 2;
+	return *cycles >= 200 && *cycles <= 320 && *lines >= 400 && *lines < MAX_SCANLINES_PER_FRAME;
+}
+
+static bool Videl_RasterInterlaced(void)
+{
+	return (IoMem_ReadWord(0xff82c2) & 0x02) != 0;
+}
+
+/**
+ * Does the frame that VBL 'vbl' starts begin in the middle of a line ?  The
+ * VBL comes at the half line after VSS, a scan line starts at an even one, and
+ * an interlaced field has an odd number of them, so there every other VBL does.
+ */
+static bool Videl_RasterMidLine(int vbl)
+{
+	bool mid = (IoMem_ReadWord(0xff82ac) & 1) == 0;
+
+	return Videl_RasterInterlaced() ? mid != ((vbl & 1) == 0) : mid;
+}
+
+/* A field that ends in mid-line has one line less than the one before it */
+bool VIDEL_IsShortField(int vbl)
+{
+	return Videl_RasterInterlaced() && !Videl_RasterMidLine(vbl);
+}
+
+/**
+ * Where VBL 'vbl' comes in the line, from its place in a frame that begins with
+ * a line (cycles at 8 MHz).  That is 64 cycles into the line, on RGB and VGA
+ * alike, and at its start on a mono monitor (VSYNC in a logic analyzer's
+ * captures of five modes).
+ */
+int VIDEL_GetVblDelay(int vbl)
+{
+	int delay;
+
+	if (!Videl_RasterActive())
+		return 0;
+	delay = videl.monitor_type == FALCON_MONITOR_MONO ? -64 : 0;
+	return Videl_RasterMidLine(vbl) ? delay + (nCyclesPerLine >> nCpuFreqShift) / 2 : delay;
+}
+
+/**
+ * The display lines of this frame in Hatari's HBL grid: the first one's HBL
+ * and their number.  false: not handled per line, or no display.
+ */
+static bool Videl_RasterGeometry(int *first, int *lines)
+{
+	int vft, vss, vdb, vde, scans, f;
+
+	if (!Videl_RasterActive())
 		return false;
 	vft = IoMem_ReadWord(0xff82a2) & 0x07ff;
 	vdb = IoMem_ReadWord(0xff82a8) & 0x07ff;
@@ -205,10 +303,8 @@ static bool Videl_RasterGeometry(int *first, int *lines, int *step)
 		return false;
 
 	scans = (vde - vdb) >> 1;
-	if (vss <= vft)
-		f = (vft + 1 - vss + vdb + 1) >> 1;
-	else
-		f = (vdb + 1) >> 1;
+	f = vdb + (vss <= vft ? vft + 1 - vss : 0) + Videl_RasterMidLine(nVBLs);
+	f = (f + 1) >> 1;
 	if (f < 1)
 		f = 1;
 	if (scans > nScanlinesPerFrame - 2)
@@ -217,22 +313,52 @@ static bool Videl_RasterGeometry(int *first, int *lines, int *step)
 		f = nScanlinesPerFrame - 1 - scans;
 
 	*first = f;
-	*step = (vmode & 0x01) ? 2 : 1;
-	*lines = scans / *step;
-	if (*lines > VIDEL_RASTER_MAX_LINES)
-		*lines = VIDEL_RASTER_MAX_LINES;
-	return *lines > 0;
+	*lines = scans < VIDEL_RASTER_MAX_LINES ? scans : VIDEL_RASTER_MAX_LINES;
+	return scans > 0;
 }
 
-/* Where a line's display starts and ends in the HBL grid (CPU cycles) */
-static int Videl_RasterLineStart(void)
+/**
+ * HDE in the HBL grid (cycles of the CPU's clock from the line's start); -1: it
+ * is never reached.  HHT + 2 units of the horizontal registers are half a line,
+ * and HDE belongs to the second half.
+ */
+static int Videl_RasterDisplayEnd(void)
 {
-	return (nScreenRefreshRate == VIDEO_60HZ ? LINE_START_CYCLE_60 : LINE_START_CYCLE_50) << nCpuFreqShift;
+	int units = (IoMem_ReadWord(0xff8282) & 0x1ff) + 2;
+	int hde = IoMem_ReadWord(0xff828a) & 0x1ff;
+	int half = nCyclesPerLine / 2;
+
+	return hde < units ? half + hde * half / units : -1;
 }
 
-static int Videl_RasterLineEnd(void)
+/* The time a line's pixels take (cycles of the CPU's clock) */
+static int Videl_RasterDisplayLength(void)
 {
-	return (nScreenRefreshRate == VIDEO_60HZ ? LINE_END_CYCLE_60 : LINE_END_CYCLE_50) << nCpuFreqShift;
+	int units = (IoMem_ReadWord(0xff8282) & 0x1ff) + 2;
+	int pixels = (vr.lineWidth & 0x03ff) * 16 / VIDEL_getScreenBpp();
+	int cycPerPixel, divider;
+
+	if (!Videl_GetPixelCyclesAndDivider(&cycPerPixel, &divider))
+		return 0;
+	return pixels * cycPerPixel * (nCyclesPerLine / 2) / (units * divider);
+}
+
+/**
+ * The place in the line where the display ends for Timer B and the HBL
+ * interrupt, or starts (cycles at 8 MHz).  -1: not known here (the caller keeps
+ * the ST's).
+ */
+int VIDEL_GetDisplayPos(bool start)
+{
+	int pos, cycles;
+
+	if (!Videl_RasterActive() || (pos = Videl_RasterDisplayEnd()) < 0)
+		return -1;
+	if (start)
+		pos -= Videl_RasterDisplayLength();
+	pos = (pos >> nCpuFreqShift) + VIDEL_HBL_AFTER_HDE;
+	cycles = nCyclesPerLine >> nCpuFreqShift;
+	return pos < 4 ? 4 : pos > cycles - 4 ? cycles - 4 : pos;
 }
 
 /* The host colours of the palette the Videl has now; returns their count */
@@ -241,7 +367,8 @@ static int Videl_RasterPalette(uint32_t *native)
 	int bpp = VIDEL_getScreenBpp();
 	int colors, i, r, g, b;
 
-	if (bpp > 8)
+	/* (a mono monitor: the frame's, colour writes do not get here) */
+	if (bpp > 8 || videl.monitor_type == FALCON_MONITOR_MONO)
 		return 0;
 	colors = 1 << bpp;
 	for (i = 0; i < colors; i++)
@@ -274,28 +401,41 @@ static int Videl_RasterPalette(uint32_t *native)
 	return colors;
 }
 
-/* Source line k starts its display now */
+/* The scan line's last burst has gone: on to the next line's address */
+static void Videl_RasterLineDone(void)
+{
+	int words = (vr.lineWidth & 0x03ff) + (vr.lineOffset & 0x01ff);
+
+	vr.fetching = false;
+	if ((vr.mode & 1) && (vr.scan & 1))	/* the first showing of a doubled line (vr.scan: the next one) */
+		return;
+	if (vr.latched > 0 && vr.hs[vr.latched - 1])
+		words += VIDEL_getScreenBpp();	/* the extra group read for the fine scroll */
+	if (Videl_RasterInterlaced())
+		words *= 2;			/* the other field's line */
+	vr.counter = (vr.counter + 2 * words) & 0xffffff;
+	videl.videoRaster = vr.counter;
+}
+
+/* Source line k's first burst comes now */
 static void Videl_RasterLatch(int k)
 {
 	int bpp = VIDEL_getScreenBpp();
-	int words;
 
 	if (k == 0)
 	{
 		if (!vr.counterWritten)
-			vr.counter = Video_GetScreenBaseAddr();
+		{
+			vr.counter = vr.base;
+			if (Videl_RasterInterlaced() && Videl_RasterMidLine(nVBLs))
+				vr.counter += 2 * ((vr.lineWidth & 0x03ff) + (vr.lineOffset & 0x01ff));
+		}
 		vr.palDirty = true;		/* every frame's first line has its palette */
 	}
 	vr.addr[k] = vr.counter;
 	vr.hs[k] = bpp < 16 ? (vr.hscroll & 0x0f) : 0;
 
-	words = (vr.lineWidth & 0x03ff) + (vr.lineOffset & 0x01ff);
-	if (vr.hs[k])
-		words += bpp;			/* the extra group read for the fine scroll */
-	vr.counter = (vr.counter + 2 * words) & 0xffffff;
-	videl.videoRaster = vr.counter;
-
-	if (vr.palDirty)
+	if (vr.palDirty && !Videl_RasterInterlaced())
 	{
 		int n = Videl_RasterPalette(vr.native);
 		if (n > 0)
@@ -304,33 +444,57 @@ static void Videl_RasterLatch(int k)
 	}
 }
 
-/* Latch the lines whose display started before HBL hbl, cycle cyc */
-static void Videl_RasterSyncTo(int hbl, int cyc)
+/**
+ * Follow the lines up to HBL hbl, cycle cyc.  Returns the bytes fetched of a
+ * line that has bursts to come (vr.counter is its address); *busy: one runs.
+ */
+static uint32_t Videl_RasterSyncTo(int hbl, int cyc, bool *busy)
 {
-	int first, lines, step, start;
+	int first, lines, start, now;
+	uint32_t fetched = 0;
+	bool done;
 
-	if (!Videl_RasterGeometry(&first, &lines, &step))
-		return;
-	start = Videl_RasterLineStart();
-	while (vr.latched < lines)
+	*busy = false;
+	if (!Videl_RasterGeometry(&first, &lines))
+		return 0;
+	start = Combel_Video_FirstBurst(LINE_START_CYCLE_50 << nCpuFreqShift);
+	now = hbl * nCyclesPerLine + cyc;
+	while (vr.scan < lines)
 	{
-		int h = first + vr.latched * step;
-		if (h > hbl || (h == hbl && start > cyc))
+		int at = (first + vr.scan) * nCyclesPerLine + start;
+
+		if (at > now)
 			break;
-		Videl_RasterLatch(vr.latched);
-		vr.latched++;
+		if (vr.fetching)
+			Videl_RasterLineDone();
+		if (!(vr.mode & 1) || !(vr.scan & 1))	/* (else: the second showing of a doubled line) */
+			Videl_RasterLatch(vr.latched++);
+		vr.fetching = true;
+		vr.fetchStart = at;
+		vr.scan++;
 	}
+	if (vr.fetching)
+	{
+		fetched = Combel_Video_Fetched(now - vr.fetchStart, busy, &done);
+		if (done)
+		{
+			Videl_RasterLineDone();
+			fetched = 0;
+		}
+	}
+	return fetched;
 }
 
 /* Before a register write takes effect: the lines due so far keep the old values */
 static void Videl_RasterSyncOnWrite(void)
 {
 	int frameCycles, hbl, cyc;
+	bool busy;
 
-	if (!ConfigureParams.Screen.bVidelRaster || !Config_IsMachineFalcon() || bUseVDIRes)
+	if (!Videl_RasterActive())
 		return;
 	Video_GetPosition_OnWriteAccess(&frameCycles, &hbl, &cyc);
-	Videl_RasterSyncTo(hbl, cyc);
+	Videl_RasterSyncTo(hbl, cyc, &busy);
 }
 
 /**
@@ -340,11 +504,14 @@ static void Videl_RasterSyncOnWrite(void)
  */
 int VIDEL_RasterIsDisplayLine(int hbl)
 {
-	int first, lines, step;
+	int first, lines;
 
-	if (!Videl_RasterGeometry(&first, &lines, &step))
+	if (!Videl_RasterGeometry(&first, &lines))
 		return -1;
-	return hbl >= first && hbl < first + lines * step;
+	hbl -= first;
+	if (hbl < 0 || hbl >= lines)
+		return 0;
+	return !(IoMem_ReadWord(0xff82c2) & 1) || (hbl & 1) == 0 || hbl == lines - 1;
 }
 
 static void Videl_SetDefaultSavedRes(void)
@@ -553,30 +720,15 @@ void VIDEL_SyncMode_WriteByte(void)
 void VIDEL_ScreenCounter_ReadByte(void)
 {
 	uint32_t addr = videl.videoRaster;
-	int first, lines, step;
 
-	if (Videl_RasterGeometry(&first, &lines, &step))
+	if (Videl_RasterActive())
 	{
 		int frameCycles, hbl, cyc;
+		bool busy;
 
 		Video_GetPosition_OnReadAccess(&frameCycles, &hbl, &cyc);
-		Videl_RasterSyncTo(hbl, cyc);
-		if (vr.latched == 0 && !vr.counterWritten)
-			addr = Video_GetScreenBaseAddr();
-		else
-			addr = vr.counter;
-		/* In a line's display: its first byte plus what was fetched so far */
-		if (vr.latched > 0 && hbl == first + (vr.latched - 1) * step)
-		{
-			int start = Videl_RasterLineStart(), end = Videl_RasterLineEnd();
-			if (cyc >= start && cyc < end)
-			{
-				int k = vr.latched - 1;
-				int bpp = VIDEL_getScreenBpp();
-				int bytes = 2 * ((vr.lineWidth & 0x03ff) + (vr.hs[k] ? bpp : 0));
-				addr = (vr.addr[k] + (uint32_t)((int64_t)bytes * (cyc - start) / (end - start))) & 0xfffffc;
-			}
-		}
+		addr = Videl_RasterSyncTo(hbl, cyc, &busy);
+		addr = (vr.counter + addr + (busy ? 0 : 2)) & 0xffffff;
 	}
 	IoMem[0xff8205] = ( addr >> 16 ) & 0xff;
 	IoMem[0xff8207] = ( addr >> 8 ) & 0xff;
@@ -592,13 +744,12 @@ void VIDEL_ScreenCounter_WriteByte(void)
 {
 	uint32_t addr_new = videl.videoRaster;
 	uint8_t AddrByte = IoMem[ IoAccessCurrentAddress ];
-	int first, lines, step;
-	bool raster = Videl_RasterGeometry(&first, &lines, &step);
+	bool raster = Videl_RasterActive();
 
 	if (raster)
 	{
 		Videl_RasterSyncOnWrite();
-		addr_new = (vr.latched == 0 && !vr.counterWritten) ? Video_GetScreenBaseAddr() : vr.counter;
+		addr_new = vr.counter;
 	}
 
 	/* Compute the new video address with one modified byte */
@@ -612,7 +763,7 @@ void VIDEL_ScreenCounter_WriteByte(void)
 	videl.videoRaster = addr_new;
 	if (raster)
 	{
-		vr.counter = addr_new;		/* the next line's address */
+		vr.counter = addr_new;		/* the address of the line being fetched, or the next */
 		vr.counterWritten = true;
 	}
 	LOG_TRACE(TRACE_VIDEL, "Videl : $ff8205/07/09 Sync Mode write: 0x%08x\n", addr_new);
@@ -662,10 +813,13 @@ void VIDEL_Line_Width_WriteWord(void)
  */
 void VIDEL_ScreenBase_WriteByte(void)
 {
+	Videl_RasterSyncOnWrite();		/* (a frame whose fetch has begun keeps the old base) */
+
 	if ((IoAccessCurrentAddress == 0xff8201) || (IoAccessCurrentAddress == 0xff8203)) {
 		/* Reset screen base low register */
 		IoMem[0xff820d] = 0;
 	}
+	vr.base = Video_GetScreenBaseAddr();
 
 	LOG_TRACE(TRACE_VIDEL, "Videl : $%04x Screen base write: 0x%02x\t (screen: 0x%04x)\n",
 	          IoAccessCurrentAddress, IoMem[IoAccessCurrentAddress],
@@ -906,13 +1060,53 @@ void VIDEL_HEE_WriteWord(void)
 }
 
 /**
- *  Write Vertical Frequency Counter (VFC)
+ * The beam's place in half lines: HHC counts 0 .. HHT+1 along each of them, VFC
+ * counts them, 0 .. VFT.  The VBL comes at VFC = VSS + 1 (both Falcons of
+ * FALCREF 2.2, all modes).
+ */
+static void Videl_ReadBeam(uint16_t *vfc, uint16_t *hhc)
+{
+	int units = (IoMem_ReadWord(0xff8282) & 0x1ff) + 2;
+	int vft = IoMem_ReadWord(0xff82a2) & 0x07ff;
+	int vss = IoMem_ReadWord(0xff82ac) & 0x07ff;
+	int half = nCyclesPerLine / 2;
+	int frameCycles, hbl, cyc;
+
+	Video_GetPosition_OnReadAccess(&frameCycles, &hbl, &cyc);
+	*hhc = cyc % half * units / half;
+	cyc += half - (VIDEL_VFC_AFTER_HHC << nCpuFreqShift);
+	*vfc = (vss + vft + 1 - Videl_RasterMidLine(nVBLs) + 2 * hbl + cyc / half) % (vft + 1);
+}
+
+/**
+ *  Read Horizontal Hold Counter (HHC)
+ */
+void VIDEL_HHC_ReadWord(void)
+{
+	uint16_t vfc, hhc;
+
+	if (Videl_RasterActive())
+	{
+		Videl_ReadBeam(&vfc, &hhc);
+		IoMem_WriteWord(0xff8280, hhc);
+	}
+	LOG_TRACE(TRACE_VIDEL, "Videl : $ff8280 Horizontal Hold Counter (HHC) read: 0x%04x\n",
+	          IoMem_ReadWord(0xff8280));
+}
+
+/**
+ *  Read Vertical Frequency Counter (VFC)
  */
 void VIDEL_VFC_ReadWord(void)
 {
-	IoMem_WriteWord(0xff82a0, videl.vertFreqCounter);
-	videl.vertFreqCounter++;
-	LOG_TRACE(TRACE_VIDEL, "Videl : $ff82a0 Vertical Frequency Counter (VFC) read: 0x%04x\n", videl.vertFreqCounter);
+	uint16_t vfc = videl.vertFreqCounter, hhc;
+
+	if (Videl_RasterActive())
+		Videl_ReadBeam(&vfc, &hhc);
+	else
+		videl.vertFreqCounter++;
+	IoMem_WriteWord(0xff82a0, vfc);
+	LOG_TRACE(TRACE_VIDEL, "Videl : $ff82a0 Vertical Frequency Counter (VFC) read: 0x%04x\n", vfc);
 }
 
 /**
@@ -983,6 +1177,8 @@ void VIDEL_VCO_WriteWord(void)
  */
 void VIDEL_VMD_WriteWord(void)
 {
+	Videl_RasterSyncOnWrite();
+	vr.mode = IoMem_ReadWord(0xff82c2);
 	LOG_TRACE(TRACE_VIDEL, "Videl : $ff82c2 Video Mode (VDM) write: 0x%04x\n",
 	          IoMem_ReadWord(0xff82c2));
 }
@@ -999,6 +1195,8 @@ void VIDEL_RestartVideoCounter(void)
 
 	/* A new frame for the per-line state (after VIDEL_renderScreen) */
 	vr.latched = 0;
+	vr.scan = 0;
+	vr.fetching = false;
 	vr.counterWritten = false;
 	if (ConfigureParams.Screen.bVidelRaster && !bUseVDIRes)
 		ConvGen_TTBeginFrame(VIDEL_RASTER_MAX_LINES);
@@ -1014,7 +1212,7 @@ void VIDEL_VideoRasterHBL(void)
 
 	videl.videoRaster += linewidth + lineoffset;
 
-	/* TODO: VFC is incremented every half line, here, we increment it every line */
+	/* (without --videl-raster; see VIDEL_VFC_ReadWord() for the rest) */
 	videl.vertFreqCounter++;
 
 	/* Tell COMBEL what Videl will be asking ST-RAM for */
@@ -1362,9 +1560,9 @@ static int VIDEL_getScreenHeight(void)
  * Report Videl's appetite for source data to COMBEL, which owns the ST-RAM
  * schedule (see falcon/combel.c).  Videl drains its FIFO at the pixel rate and
  * raises VREQ when it needs more; everything below is the geometry that sets
- * that rate, read straight out of the Videl timing registers rather than out
- * of Hatari's ST-derived HBL grid -- for VGA the two disagree by a factor of
- * two on the line count while agreeing on the frame length.
+ * that rate, read straight out of the Videl timing registers.  (Hatari's grid
+ * of lines has the same period: from these registers on VGA, see
+ * VIDEL_GetLineGrid(), and a constant that agrees with them on RGB and mono.)
  *
  * Called on every HBL, which is how a mode change part way down a frame gets
  * picked up.
@@ -1373,12 +1571,11 @@ void VIDEL_UpdateBusDemand(void)
 {
 	COMBEL_VIDEO_DEMAND demand;
 	int cycPerPixel, divider, baseclock, hfreq;
-	uint32_t linewidth, hht, vmode, vdb, vde, line_units, win_units;
-	uint32_t hdb, hdb_reg, bpp, xsize;
-	int hlshift;
+	uint32_t linewidth, hht, vdb, vde, line_units, win_units;
+	uint32_t hdb, hde, bpp, xsize;
+	int hlshift, first, lines;
 
-	if (!ConfigureParams.System.bVidelBusContention
-	    || !Config_IsMachineFalcon() || bUseVDIRes) {
+	if (!Config_IsMachineFalcon() || bUseVDIRes) {
 		Combel_Video_Idle();
 		return;
 	}
@@ -1412,6 +1609,12 @@ void VIDEL_UpdateBusDemand(void)
 		return;
 	}
 	demand.line_cycles = MachineClocks.CPU_Freq_Emul / hfreq;
+	/* The refills must keep to the lines Timer B and the HBL count.  The
+	 * 1026 clocks of a mode with HHT $1ff against 1024 of video.c's took
+	 * them 200 clocks, a fifth of a line, off by mid-display (f030probe's
+	 * "prof" rows of modes $xA and $xB). */
+	if (abs((int)demand.line_cycles - nCyclesPerLine) * 50 < nCyclesPerLine)
+		demand.line_cycles = nCyclesPerLine;
 
 	/* Lines of source data, from VDB/VDE.  Both count half lines, in an
 	 * interlaced mode too: TOS 4's 640x400 RGB modes program VFT $270 (624
@@ -1420,10 +1623,8 @@ void VIDEL_UpdateBusDemand(void)
 	 * steal following the bytes per scanned line like any other mode
 	 * (2026-11-23).  Counting whole lines here made every interlaced mode
 	 * fail the 40 Hz check below and switched contention off.  A
-	 * line-doubled mode shows each source line on two scan lines but reads
-	 * it once: mikro measured doubling costing a few percent, not the
-	 * doubling that a displayed-pixel model predicts. */
-	vmode = IoMem_ReadWord(0xff82c2);
+	 * line-doubled mode reads its source line on both scan lines that show
+	 * it (combel.c). */
 	vdb = IoMem_ReadWord(0xff82a8) & 0x07ff;
 	vde = IoMem_ReadWord(0xff82aa) & 0x07ff;
 	hlshift = 1;
@@ -1431,11 +1632,10 @@ void VIDEL_UpdateBusDemand(void)
 		Combel_Video_Idle();
 		return;
 	}
-	demand.line_step = (vmode & 0x01) ? 2 : 1;
-	demand.first_line = vdb >> hlshift;
-	demand.source_lines = ((vde - vdb) >> hlshift) / demand.line_step;
-	if (demand.source_lines == 0
-	    || demand.first_line + demand.source_lines * demand.line_step
+	demand.first_line = Videl_RasterGeometry(&first, &lines) ? (uint32_t)first : vdb >> hlshift;
+	demand.lines = (vde - vdb) >> hlshift;
+	if (demand.lines == 0
+	    || demand.first_line + demand.lines
 	       > MachineClocks.CPU_Freq_Emul / demand.line_cycles / 40) {
 		/* No display, or more scan lines than the line rate leaves room
 		 * for at 40 Hz -- another half-written state. */
@@ -1443,6 +1643,10 @@ void VIDEL_UpdateBusDemand(void)
 		return;
 	}
 
+	bpp = VIDEL_getScreenBpp();
+	xsize = linewidth * 16 / bpp;
+	if (vr.hscroll && bpp < 16)
+		linewidth += bpp;		/* the extra group of planes */
 	demand.longs_per_line = (linewidth * 2 + 3) / 4;
 
 	/* Where in the line the pixels are output.  One HHT/HDB register unit is
@@ -1453,26 +1657,29 @@ void VIDEL_UpdateBusDemand(void)
 	 * 640x480 gives 320 of 400 units, 15 kHz RGB 320x200 gives 80 of 128,
 	 * and mono gives units == pixels.  (Note this disagrees by a factor of
 	 * 'divider' with the pixel conversion in VIDEL_getScreenWidth, whose own
-	 * comment says that interpretation is not established.)
-	 * Bit 9 of HDB means the display begins in the previous line's units,
-	 * which we take as "at the start of this one". */
-	bpp = VIDEL_getScreenBpp();
-	xsize = linewidth * 16 / bpp;
+	 * comment says that interpretation is not established.) */
 	line_units = 2 * (hht + 2);
 	win_units = xsize * cycPerPixel / divider;
-
-	hdb_reg = IoMem_ReadWord(0xff8288);
-	hdb = (hdb_reg & 0x0200) ? 0 : (hdb_reg & 0x1ff);
-
-	if (win_units == 0 || win_units > line_units) {
-		hdb = 0;			/* programming we cannot place */
-		win_units = line_units;
-	}
-	if (hdb + win_units > line_units)
-		hdb = line_units - win_units;
-
-	demand.display_start = (uint32_t)((uint64_t)hdb * demand.line_cycles / line_units);
+	if (win_units == 0 || win_units > line_units)
+		win_units = line_units;		/* programming we cannot place */
 	demand.display_cycles = (uint32_t)((uint64_t)win_units * demand.line_cycles / line_units);
+
+	/* The Videl begins to fill its FIFO at HDB and drains it up to HDE.  A
+	 * logic analyzer on a Falcon has DE fall at HDE and rise a line's pixels
+	 * before that, and the first burst within a clock or two of HDB, 48 to
+	 * 103 before DE, in five modes: 640x480 in 256 colours on VGA; 320x200
+	 * and 640x400i in 256, ST medium on RGB; 640x400 on a mono monitor. */
+	hdb = IoMem_ReadWord(0xff8288);
+	hde = IoMem_ReadWord(0xff828a) & 0x1ff;
+	if (hde >= hht + 2)
+		hde = hht + 1;
+	demand.display_start = (int)((line_units / 2 + hde) * demand.line_cycles / line_units)
+			       - (int)demand.display_cycles;
+	demand.fill_start = (int)((hdb & 0x1ff) * demand.line_cycles / line_units)
+			    - (hdb & 0x200 ? (int)demand.line_cycles / 2 : 0);
+	if (demand.fill_start > demand.display_start
+	    || demand.display_start - demand.fill_start > (int)demand.line_cycles / 4)
+		demand.fill_start = demand.display_start - (100 << nCpuFreqShift) / 2;
 
 	Combel_Video_SetDemand(&demand);
 }
@@ -1613,11 +1820,13 @@ bool VIDEL_renderScreen(void)
 	/* Per-line Videl state: the frame's lines not latched yet follow the
 	 * registers as they are now (the VBL comes after the last line) */
 	{
-		int first, lines, step, k;
+		int first, lines, k;
 
-		if (Videl_RasterGeometry(&first, &lines, &step))
+		if (!Videl_RasterInterlaced() && Videl_RasterGeometry(&first, &lines))
 		{
-			Videl_RasterSyncTo(INT_MAX, 0);
+			bool busy;
+
+			Videl_RasterSyncTo(nScanlinesPerFrame + 1, 0, &busy);
 			if (vbpp == 16 && videl.hdbPixelShift)
 				for (k = 0; k < vr.latched; k++)
 					vr.addr[k] = (vr.addr[k] + 2 * videl.hdbPixelShift) & 0xffffff;

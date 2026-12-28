@@ -173,6 +173,7 @@ const char MFP_fileid[] = "Hatari mfp.c";
 #include "utils.h"
 #include "scc.h"
 #include "blitter.h"
+#include "cpu/cpu030_timing.h"
 #include "falcon/nvram.h"
 
 
@@ -1672,6 +1673,36 @@ static uint8_t	MFP_ReadTimer_CD ( MFP_STRUCT *pMFP , uint8_t TimerControl, uint8
 
 /*-----------------------------------------------------------------------*/
 /**
+ * What a read of a data register returns for a timer that runs in delay mode.
+ * The 68901 does not give the count at the time of the read : it gives the one
+ * it kept when DS was released the last time before the read, that is at the
+ * end of the CPU's previous bus cycle. A 68000 always has a prefetch just
+ * before, but a loop in the 68030's caches makes no bus cycles at all : 200
+ * turns of SUBQ/BNE between two reads of TADR read as 3 counts instead of 61
+ * on two Falcons (F030Arcade, f030probe/PROGRESS.md).
+ * cpu030t_ds_age() is 0 when the 68030 timing model is not used.
+ */
+static uint8_t	MFP_LatchedCount ( uint8_t TimerControl , uint8_t MainCounter , uint32_t TimerCycles , interrupt_id Handler )
+{
+	int64_t Cycles;
+	int Age;
+
+	if ( TimerControl == 0 || TimerControl > 7 || TimerCycles == 0 || !CycInt_InterruptActive ( Handler ) )
+		return MainCounter;
+	Age = cpu030t_ds_age ();
+	if ( Age == 0 )
+		return MainCounter;
+
+	Cycles = CycInt_FindCyclesRemaining ( Handler , INT_MFP_CYCLE )
+		+ (int64_t)Age * MachineClocks.MFP_Timer_Freq / MachineClocks.CPU_Freq_Emul;
+	while ( Cycles > TimerCycles )			/* the timer was reloaded since */
+		Cycles -= TimerCycles;
+	return MFP_CYCLE_TO_REG ( Cycles , TimerControl );
+}
+
+
+/*-----------------------------------------------------------------------*/
+/**
  * Start Timer A
  */
 static void	MFP_StartTimerA ( MFP_STRUCT *pMFP )
@@ -2754,7 +2785,8 @@ void	MFP_TimerAData_ReadByte ( void )
 	if ( pMFP->TACR != 8 )				/* Is event count? Need to update counter */
 		MFP_ReadTimerA ( pMFP , false );	/* Store result in 'TA_MAINCOUNTER' */
 
-	IoMem[IoAccessCurrentAddress] = pMFP->TA_MAINCOUNTER;
+	IoMem[IoAccessCurrentAddress] = MFP_LatchedCount ( pMFP->TACR , pMFP->TA_MAINCOUNTER , pMFP->TimerAClockCycles ,
+		pMFP == pMFP_Main ? INTERRUPT_MFP_MAIN_TIMERA : INTERRUPT_MFP_TT_TIMERA );
 
 	if ( LOG_TRACE_LEVEL( TRACE_MFP_READ ) )
 	{
@@ -2850,7 +2882,11 @@ void MFP_TimerBData_ReadByte(void)
 		}
 	}
 
-	IoMem[IoAccessCurrentAddress] = pMFP->TB_MAINCOUNTER;
+	if ( pMFP->TBCR != 8 )
+		IoMem[IoAccessCurrentAddress] = MFP_LatchedCount ( pMFP->TBCR , pMFP->TB_MAINCOUNTER , pMFP->TimerBClockCycles ,
+			pMFP == pMFP_Main ? INTERRUPT_MFP_MAIN_TIMERB : INTERRUPT_MFP_TT_TIMERB );
+	else
+		IoMem[IoAccessCurrentAddress] = pMFP->TB_MAINCOUNTER;
 
 	if ( LOG_TRACE_LEVEL( TRACE_MFP_READ ) )
 	{
@@ -2882,7 +2918,8 @@ void	MFP_TimerCData_ReadByte(void)
 
 	MFP_ReadTimerC ( pMFP , false );		/* Store result in 'TC_MAINCOUNTER' */
 
-	IoMem[IoAccessCurrentAddress] = pMFP->TC_MAINCOUNTER;
+	IoMem[IoAccessCurrentAddress] = MFP_LatchedCount ( (pMFP->TCDCR>>4)&7 , pMFP->TC_MAINCOUNTER , pMFP->TimerCClockCycles ,
+		pMFP == pMFP_Main ? INTERRUPT_MFP_MAIN_TIMERC : INTERRUPT_MFP_TT_TIMERC );
 
 	if ( LOG_TRACE_LEVEL( TRACE_MFP_READ ) )
 	{
@@ -2925,7 +2962,8 @@ void	MFP_TimerDData_ReadByte ( void )
 	else
 	{
 		MFP_ReadTimerD ( pMFP , false );	/* Store result in 'TD_MAINCOUNTER' */
-		IoMem[IoAccessCurrentAddress] = pMFP->TD_MAINCOUNTER;
+		IoMem[IoAccessCurrentAddress] = MFP_LatchedCount ( pMFP->TCDCR&7 , pMFP->TD_MAINCOUNTER , pMFP->TimerDClockCycles ,
+			pMFP == pMFP_Main ? INTERRUPT_MFP_MAIN_TIMERD : INTERRUPT_MFP_TT_TIMERD );
 	}
 
 	if ( LOG_TRACE_LEVEL( TRACE_MFP_READ ) )

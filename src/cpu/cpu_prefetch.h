@@ -3,6 +3,8 @@
 
 #include "uae/types.h"
 
+extern bool cpu030t_placing;	/* cpu030_timing.h */
+
 #ifdef CPUEMU_20
 
 extern uae_u32 get_word_020_prefetch (int);
@@ -53,6 +55,8 @@ STATIC_INLINE void limit_all_cycles_ce020(void)
 // only for CPU internal cycles
 STATIC_INLINE void do_cycles_ce020_internal(int clocks)
 {
+	if (cpu030t_placing)	/* cpu030_timing.c has the instruction's time */
+		return;
 //fprintf ( stderr , "do_cycles_ce020_internal %d sp=%d" , clocks , currprefs.m68k_speed );
 	if (currprefs.m68k_speed < 0) {
 		regs.ce020extracycles += clocks;

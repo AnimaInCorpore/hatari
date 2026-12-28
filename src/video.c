@@ -546,6 +546,7 @@ static int LastCycleScroll8265;			/* value of Cycles_GetCounterOnWriteAccess las
 static bool RestartVideoCounter = false;	/* true when reaching the HBL to restart video counter */
 
 int	LineTimerBPos = LINE_END_CYCLE_50 + TIMERB_VIDEO_CYCLE_OFFSET;	/* position of the Timer B interrupt on active lines */
+static int	VblCycleOffset = VBL_VIDEO_CYCLE_OFFSET_STF;	/* place of the coming VBL in its line (cycles at 8 MHz) */
 int	TimerBEventCountCycleStart = -1;	/* value of Cycles_GetCounterOnWriteAccess last time timer B was started for the current VBL */
 
 static int	BlankLines = 0;			/* Number of empty line with no signal (by switching hi/lo near cycles 500) */
@@ -717,6 +718,7 @@ static void	Video_Update_Glue_State ( int FrameCycles , int HblCounterVideo , in
 static int	Video_HBL_GetDefaultPos ( void );
 static int	Video_HBL_GetCurrentPos ( void );
 static int	Video_TimerB_GetPosFromDE ( int DE_start , int DE_end );
+static int	Video_CyclesPerLine_60Hz ( void );
 static int	Video_TimerB_GetDefaultPos ( void );
 static void	Video_EndHBL ( void );
 static void	Video_StartHBL ( void );
@@ -736,6 +738,7 @@ static void	Video_ClearOnVBL(void);
 
 static void	Video_AddInterrupt ( int Line , int PosCycles , interrupt_id Handler );
 static void	Video_AddInterruptHBL ( int Line , int Pos );
+static void	Video_AddInterruptFalconHBL ( int Line );
 
 static void	Video_Res_WriteByte(void);
 static void	Video_Res_ReadByte(void);
@@ -3127,6 +3130,37 @@ void Video_Sync_WriteByte ( void )
 
 /*-----------------------------------------------------------------------*/
 /**
+ * Number of cycles (at 8 MHz) of a 60 Hz line : 508 on ST/STE/TT.
+ * The Videl of a Falcon on an RGB or TV monitor uses the same horizontal
+ * timing at 50 and 60 Hz, a line always takes 512 cycles : a Falcon in 60 Hz
+ * mode measures 59.55-59.59 Hz, which is 263 lines of 512 cycles (508 cycles
+ * would give 60.02 Hz).
+ * With a VGA monitor the lines come from the Videl's registers ; without them
+ * (--videl-raster off, or not set yet) the lines emulated here are pairs of real
+ * ones, within 0.2% of 525 lines at 31.47 kHz.
+ */
+static int Video_CyclesPerLine_60Hz ( void )
+{
+	if ( Config_IsMachineFalcon()
+	  && ( ConfigureParams.Screen.nMonitorType == MONITOR_TYPE_RGB
+	    || ConfigureParams.Screen.nMonitorType == MONITOR_TYPE_TV ) )
+		return CYCLES_PER_LINE_50HZ;
+
+	return CYCLES_PER_LINE_60HZ;
+}
+
+/**
+ * Falcon with a VGA monitor : replace the lines per frame and the cycles per line
+ * that go with the refresh rate by the Videl's
+ */
+static bool Video_FalconVgaLines ( int *Lines , int *Cycles )
+{
+	return Config_IsMachineFalcon() && VIDEL_GetLineGrid ( Lines , Cycles );
+}
+
+
+/*-----------------------------------------------------------------------*/
+/**
  * Compute the default cycle position where the HBL should happen on each line.
  * In low/med res, the position depends on the video frequency (50/60 Hz)
  * In high res, the position is always the same.
@@ -3137,7 +3171,10 @@ void Video_Sync_WriteByte ( void )
  */
 static int Video_HBL_GetDefaultPos ( void )
 {
-	int Pos;
+	int Pos , Lines;
+
+	if ( Video_FalconVgaLines ( &Lines , &Pos ) )
+		return Pos;
 
 	if ( ( IoMem_ReadByte ( 0xff8260 ) & 3 ) == 2 )		/* hi res */
 		Pos = pVideoTiming->Hbl_Int_Pos_Hi;
@@ -3147,7 +3184,8 @@ static int Video_HBL_GetDefaultPos ( void )
 		if ( IoMem_ReadByte ( 0xff820a ) & 2 )		/* 50 Hz, pos 512 */
 			Pos = pVideoTiming->Hbl_Int_Pos_Low_50;
 		else                          			/* 60 Hz, pos 508 */
-			Pos = pVideoTiming->Hbl_Int_Pos_Low_60;
+			Pos = pVideoTiming->Hbl_Int_Pos_Low_60
+				+ Video_CyclesPerLine_60Hz () - CYCLES_PER_LINE_60HZ;
 	}
 
 	return Pos;
@@ -3184,6 +3222,10 @@ static int Video_TimerB_GetPosFromDE ( int DE_start , int DE_end )
 {
 	int Pos;
 
+	/* Falcon : the Videl's display, not the ST's */
+	if ( Config_IsMachineFalcon() && ( ( Pos = VIDEL_GetDisplayPos ( IoMem[0xfffa03] & ( 1 << 3 ) ) ) >= 0 ) )
+		return Pos;
+
 	if ( ( IoMem[0xfffa03] & ( 1 << 3 ) ) == 0 )			/* we're counting end of line events */
 		Pos = DE_end + TIMERB_VIDEO_CYCLE_OFFSET;
 	else								/* we're counting start of line events */
@@ -3218,6 +3260,9 @@ static int Video_TimerB_GetDefaultPos ( void )
 {
 	int Pos;
 
+	if ( Config_IsMachineFalcon() && ( ( Pos = VIDEL_GetDisplayPos ( IoMem[0xfffa03] & ( 1 << 3 ) ) ) >= 0 ) )
+		return Pos;
+
 	if ( ( IoMem[0xfffa03] & ( 1 << 3 ) ) == 0 )			/* we're counting end of line events */
 	{
 		if ( ( IoMem_ReadByte ( 0xff8260 ) & 3 ) == 2 )		/* hi res */
@@ -3249,6 +3294,19 @@ static int Video_TimerB_GetDefaultPos ( void )
 
 //fprintf ( stderr , "timerb default pos=%d\n" , Pos );
 	return Pos;
+}
+
+
+/*-----------------------------------------------------------------------*/
+/**
+ * Falcon : the HBL interrupt doesn't come at the end
+ * of the ST's line, where Video_InterruptHandler_HBL goes to the next line, but
+ * a fixed time after the Videl's HDE (see VIDEL_GetDisplayPos)
+ */
+void Video_InterruptHandler_FalconHBL ( void )
+{
+	CycInt_AcknowledgeInterrupt();
+	M68000_Exception(EXCEPTION_NR_HBLANK , M68000_EXC_SRC_AUTOVEC);
 }
 
 
@@ -3326,7 +3384,9 @@ if ( CycInt_From_Opcode )		/* TEMP : to update CYCLES_COUNTER_VIDEO during an op
 	}
 
 	/* Set pending bit for HBL interrupt in the CPU IPL */
-	M68000_Exception(EXCEPTION_NR_HBLANK , M68000_EXC_SRC_AUTOVEC);	/* Horizontal blank interrupt, level 2 */
+	/* (on Falcon, Video_InterruptHandler_FalconHBL already did, at the place the Videl has it) */
+	if ( !Config_IsMachineFalcon() || ( VIDEL_GetDisplayPos ( false ) < 0 ) )
+		M68000_Exception(EXCEPTION_NR_HBLANK , M68000_EXC_SRC_AUTOVEC);	/* Horizontal blank interrupt, level 2 */
 
 	if (Config_IsMachineFalcon())
 	{
@@ -3367,14 +3427,20 @@ if ( CycInt_From_Opcode )		/* TEMP : to update CYCLES_COUNTER_VIDEO during an op
 		ShifterFrame.HBL_CyclePos = NewHBLPos;
 //fprintf ( stderr , "NewHBLPos %d\n", NewHBLPos );
 		Video_AddInterruptHBL ( nHBL , NewHBLPos );
+		Video_AddInterruptFalconHBL ( nHBL );
 
 		/* Add new VBL interrupt just after the last HBL (for example : VblVideoCycleOffset cycles after end of HBL 312 at 50 Hz) */
 		/* We setup VBL one HBL earlier (eg at nHBL=312 instead of 313) to be sure we don't miss it */
 		/* in case last HBL would be delayed too much (by more than VblVideoCycleOffset cycles) */
 		if (nHBL == nScanlinesPerFrame-1)
 		{
-			int CyclesToVbl = ShifterFrame.ShifterLines[nHBL].StartCycle + nCyclesPerLine +
-			       ( pVideoTiming->VblVideoCycleOffset << nCpuFreqShift ) - FrameCycles;
+			int CyclesToVbl;
+
+			VblCycleOffset = pVideoTiming->VblVideoCycleOffset;
+			if ( Config_IsMachineFalcon() )
+				VblCycleOffset += VIDEL_GetVblDelay ( nVBLs + 1 );
+			CyclesToVbl = ShifterFrame.ShifterLines[nHBL].StartCycle + nCyclesPerLine +
+			       ( VblCycleOffset << nCpuFreqShift ) - FrameCycles;
 			CycInt_AddRelativeInterrupt( CyclesToVbl, INT_CPU_CYCLE, INTERRUPT_VIDEO_VBL);
 		}
 	}
@@ -3544,6 +3610,8 @@ static void Video_EndHBL(void)
  */
 static void Video_StartHBL(void)
 {
+	int Lines , Cycles;
+
 	RestartVideoCounter = false;
 
 	if ((IoMem_ReadByte(0xff8260) & 3) == 2)  /* hi res */
@@ -3573,7 +3641,7 @@ static void Video_StartHBL(void)
 		}
 		else						/* 60 Hz */
 		{
-			nCyclesPerLine = CYCLES_PER_LINE_60HZ;
+			nCyclesPerLine = Video_CyclesPerLine_60Hz ();
 			if ( ShifterFrame.ShifterLines[ nHBL ].DisplayStartCycle == -1 )	/* start not set yet */
 				ShifterFrame.ShifterLines[ nHBL ].DisplayStartCycle = pVideoTiming->HDE_On_Low_60;
 			ShifterFrame.ShifterLines[ nHBL ].DisplayEndCycle = pVideoTiming->HDE_Off_Low_60;
@@ -3590,6 +3658,12 @@ static void Video_StartHBL(void)
 		/* Handle accurate restart of video counter only in low/med res */
 		if ( ( nHBL == pVideoTiming->RestartVideoCounter_Line_50 ) || ( nHBL == pVideoTiming->RestartVideoCounter_Line_60 ) )
 			RestartVideoCounter = true;
+	}
+
+	if ( Video_FalconVgaLines ( &Lines , &Cycles ) )
+	{
+		nCyclesPerLine = Cycles;
+		RestartVideoCounter = false;			/* (the Videl's is restarted on the VBL) */
 	}
 
 	nCyclesPerLine <<= nCpuFreqShift;
@@ -4508,6 +4582,7 @@ static void Video_ResetShifterTimings(void)
 	uint8_t nSyncByte;
 	int RefreshRate_prev;
 	int RefreshRate_new;
+	int Lines , Cycles;
 
 	nSyncByte = IoMem_ReadByte(0xff820a);
 	RefreshRate_prev = nScreenRefreshRate;
@@ -4582,7 +4657,7 @@ static void Video_ResetShifterTimings(void)
 	{
 		nScreenRefreshRate = VIDEO_60HZ;
 		nScanlinesPerFrame = SCANLINES_PER_FRAME_60HZ;
-		nCyclesPerLine = CYCLES_PER_LINE_60HZ;
+		nCyclesPerLine = Video_CyclesPerLine_60Hz ();
 		nStartHBL = VIDEO_START_HBL_60HZ;
 		nFirstVisibleHbl = FIRST_VISIBLE_HBL_60HZ;
 		nLastVisibleHbl = FIRST_VISIBLE_HBL_60HZ + NUM_VISIBLE_LINES;
@@ -4594,6 +4669,19 @@ static void Video_ResetShifterTimings(void)
 		ShifterFrame.VBLank_Off_50_CheckFreq = VIDEO_60HZ;
 		ShifterFrame.VBLank_On_60_CheckFreq = VIDEO_60HZ;
 		ShifterFrame.VBLank_On_50_CheckFreq = VIDEO_60HZ;
+	}
+
+	/* Falcon, interlaced on RGB/TV : a field is an odd number of half lines (VFT+1, */
+	/* 625 or 525) : it ends in mid-line, and the next one has a line more (FALCREF 2.2 on */
+	/* two Falcons : 50.13 fields a second, 50.05 frames when not interlaced) */
+	if ( Config_IsMachineFalcon() && VIDEL_IsShortField ( nVBLs )
+	  && ( ( IoMem_ReadWord(0xff82a2) & 0x07ff ) + 1 == 2 * nScanlinesPerFrame - 1 ) )
+		nScanlinesPerFrame--;
+
+	if ( Video_FalconVgaLines ( &Lines , &Cycles ) )
+	{
+		nScanlinesPerFrame = Lines;
+		nCyclesPerLine = Cycles;
 	}
 
 	nCyclesPerLine <<= nCpuFreqShift;
@@ -4973,6 +5061,15 @@ static void Video_AddInterruptHBL ( int Line , int Pos )
 }
 
 
+static void Video_AddInterruptFalconHBL ( int Line )
+{
+	int Pos;
+
+	if ( !bUseVDIRes && Config_IsMachineFalcon() && ( ( Pos = VIDEL_GetDisplayPos ( false ) ) >= 0 ) )
+		Video_AddInterrupt ( Line , Pos , INTERRUPT_VIDEO_FALCON_HBL );
+}
+
+
 void Video_AddInterruptTimerB ( int LineVideo , int CycleVideo , int Pos )
 {
 //fprintf ( stderr , "add timerb line=%d cycle=%d pos=%d\n" , LineVideo , CycleVideo , Pos );
@@ -5032,6 +5129,7 @@ void Video_StartInterrupts ( int PendingCyclesOver )
 				nVBLs , FrameCycles , Pos );
 			CycInt_AddRelativeInterrupt ( 8 , INT_CPU_CYCLE, INTERRUPT_VIDEO_HBL );		/* use 8 instead of 4 to happen after immediate timer b */
 		}
+		Video_AddInterruptFalconHBL ( 0 );
 	}
 
 	/* When using VDI, we setup the next VBL here ; else it will be setup at the start of the last HBL */
@@ -5074,12 +5172,13 @@ void Video_InterruptHandler_VBL ( void )
 		CycInt_AcknowledgeInterrupt();
 
 	/* Set frame cycles, used for Video Address */
-	Cycles_SetCounter(CYCLES_COUNTER_VIDEO, PendingCyclesOver + ( pVideoTiming->VblVideoCycleOffset << nCpuFreqShift ) );
+	Cycles_SetCounter(CYCLES_COUNTER_VIDEO, PendingCyclesOver + ( VblCycleOffset << nCpuFreqShift ) );
 
 	VBL_ClockCounter_prev = VBL_ClockCounter;
 	VBL_ClockCounter = CyclesGlobalClockCounter - PendingCyclesOver;
-	/* The VBL interrupt starts at "VblVideoCycleOffset" cycles since the start of the VBL */
-	VBL_ClockCounter -= pVideoTiming->VblVideoCycleOffset << nCpuFreqShift;
+	/* The VBL interrupt starts at "VblCycleOffset" cycles since the start of the VBL */
+	VBL_ClockCounter -= VblCycleOffset << nCpuFreqShift;
+	VblCycleOffset = pVideoTiming->VblVideoCycleOffset;		/* (for a VBL that no HBL adds) */
 
 	/* Clear any key presses which are due to be de-bounced (held for one ST frame) */
 	IKBD_DebounceAllKeys();

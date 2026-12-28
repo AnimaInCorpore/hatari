@@ -1684,6 +1684,7 @@ void flush_cpu_caches(bool force)
 					icaches030[i].valid[2] = 0;
 					icaches030[i].valid[3] = 0;
 				}
+				cpu030t_icache_flush(-1);
 			}
 			regs.cacr &= ~0x08;
 #ifdef DEBUGGER
@@ -1692,6 +1693,7 @@ void flush_cpu_caches(bool force)
 		}
 		if (regs.cacr & 0x04) { // clear entry in instr cache
 			icaches030[(regs.caar >> 4) & (CACHELINES030 - 1)].valid[(regs.caar >> 2) & 3] = 0;
+			cpu030t_icache_flush((regs.caar >> 2) & (CACHELINES030 * 4 - 1));
 			regs.cacr &= ~0x04;
 #ifdef DEBUGGER
 			flush_cpu_cache_debug(regs.caar, CACHELINES030);
@@ -2901,7 +2903,6 @@ static void Exception_FlushCycles_CE(void)
 	/* only m68k_run_2ce() and m68k_run_mmu030() collect them */
 	if ( currprefs.cpu_model == 68020 || currprefs.cpu_model == 68030 )
 		Exception_FlushedCycles += cycles;
-	cpu030t_exception_flushed ( currcycle );
 	currcycle = 0;
 }
 
@@ -2916,7 +2917,6 @@ static int Exception_BookCycles_CE(void)
 	Exception_FlushCycles_CE ();
 	cycles = Exception_FlushedCycles;
 	Exception_FlushedCycles = 0;
-	cpu030t_exception_booked ();
 	return cycles;
 }
 #endif
@@ -2939,6 +2939,7 @@ static int iack_cycle(int nr)
 	}
 #else
 	int e_cycles;
+	bool mfp = false;
 	int cycle_exact = currprefs.cpu_cycle_exact && !currprefs.mmu_model;	// TODO/CHECK HATARI : use CpuRunCycleExact instead ?
 
 	if ( CPU030T_ACTIVE )
@@ -2989,13 +2990,13 @@ static int iack_cycle(int nr)
 			/* Update pending interrupts just before doing the IACK sequence */
 			CycInt_Process();
 			vector = MFP_ProcessIACK ( nr );
+			mfp = true;
 
 			/* Add the cycles used by the IACK sequence (IACK to DTACK transition) */
 			if (cycle_exact)
 				x_do_cycles ( CPU_IACK_CYCLES_MFP_CE * cpucycleunit );
 			else
 				M68000_AddCycles ( CPU_IACK_CYCLES_MFP );
-			cpu030t_iack_mfp();
 			CPU_IACK = false;
 		}
 
@@ -3070,6 +3071,8 @@ static int iack_cycle(int nr)
 	/* Add 4 idle cycles for CE mode. For non-CE mode, this will be counted in add_approximate_exception_cycles() */
 	if (cycle_exact)
 		x_do_cycles( 4 * cpucycleunit );
+	if ( CPU030T_ACTIVE )
+		cpu030t_iack ( nr, mfp );
 #endif
 	return vector;
 }
@@ -3347,8 +3350,9 @@ static void Exception_mmu030 (int nr, uaecptr oldpc)
 		} else {
 			Exception_build_stack_frame(oldpc, currpc, regs.mmu_ssw, vector_nr, 0xB);
 			/* A long-frame fault's round trip is 268 cycles dearer than a
-			 * short-frame one on a Falcon, 50 here: fitted, the mechanism
-			 * is not identified (f030probe mmu.own.flt.*, 2026-11-24) */
+			 * short-frame one on a Falcon.  Its 46 words on the bus are
+			 * nearly all of that; the rest is fitted (f030probe
+			 * mmu.own.flt.*, 2026-12-28) */
 			if (currprefs.cpu_cycle_exact && mmu030_faultb_clocks)
 				x_do_cycles(mmu030_faultb_clocks * cpucycleunit);
 		}
@@ -6745,6 +6749,8 @@ insretry:
 #ifdef WINUAE_FOR_HATARI
 						currcycle = 0;
 #endif
+						if (cpu030t_enabled)
+							cpu030t_instruction_begin(regs.opcode, regs.instruction_pc, cpudatatbl[regs.opcode].length);
 						(*cpufunctbl_noret[regs.opcode])(regs.opcode);
 
 						wait_memory_cycles();
@@ -7259,6 +7265,8 @@ fprintf ( stderr , "cache valid %d tag1 %x lws1 %x ctag %x data %x mem=%x\n" , c
 #endif
 #endif
 
+				if (cpu030t_enabled)
+					cpu030t_instruction_begin(r->opcode, r->instruction_pc, cpudatatbl[r->opcode].length);
 				(*cpufunctbl_noret[r->opcode])(r->opcode);
 		
 				wait_memory_cycles();
@@ -7835,6 +7843,7 @@ void m68k_run(void)
 
 		currprefs.cpu_model < 68020 ? m68k_run_2_000 : m68k_run_2_020;
 
+	cpu030t_enabled = cpu030t_placing = false;	/* (the 68030 loops switch it on) */
 	run_func();
 
 #ifdef WITH_THREADED_CPU
@@ -9536,7 +9545,7 @@ static void start_020_cycle(void)
 	if ( Blitter_CPU030_ParallelCycles )
 		Blitter_CPU030_BusAccess ();
 	if ( Blitter_CPU030_CountBus )
-		Blitter_CPU030_BusCount ();
+		Blitter_CPU030_BusCount ( 1 );
 #endif
 	regs.ce020startcycle = get_cycles();
 }
@@ -9547,7 +9556,7 @@ static void start_020_cycle_prefetch(bool opcode)
 	if ( Blitter_CPU030_ParallelCycles )
 		Blitter_CPU030_BusAccess ();
 	if ( Blitter_CPU030_CountBus )
-		Blitter_CPU030_BusCount ();
+		Blitter_CPU030_BusCount ( 1 );
 #endif
 	regs.ce020startcycle = get_cycles();
 	// back to back prefetch cycles require 2 extra cycles (maybe)
@@ -9801,25 +9810,13 @@ STATIC_INLINE bool odd_on_port16 (uaecptr addr)
 	return (addr & 1) && (ce_banktype[addr >> 16] == CE_MEMBANK_CHIP16 || ce_banktype[addr >> 16] == CE_MEMBANK_FAST16);
 }
 
-/* The wait before the next bus cycle of one operand written to the 16-bit
- * ST-RAM port (cpu030_timing.c, cpu030t_stram_long_write) */
-STATIC_INLINE void stram_write_gap (uaecptr addr)
-{
-	int lw;
-
-	if (ce_banktype[addr >> 16] != CE_MEMBANK_CHIP16)
-		return;
-	lw = cpu030t_stram_lw_clocks();
-	if (lw)
-		x_do_cycles (lw * cpucycleunit);
-}
-
 uae_u32 mem_access_delay_long_read_ce020 (uaecptr addr)
 {
 	uae_u32 v;
+	if (cpu030t_enabled)
+		return cpu030t_read (addr, 4);
 //fprintf ( stderr , "long read ce020 %lu %lu\n" , currcycle / cpucycleunit , currcycle );
 	start_020_cycle();
-	CPU030T_BUS_PRE(addr, 4, false);
 	switch (ce_banktype[addr >> 16])
 	{
 	case CE_MEMBANK_CHIP16:
@@ -9856,10 +9853,7 @@ uae_u32 mem_access_delay_long_read_ce020 (uaecptr addr)
 		break;
 	}
 //fprintf ( stderr , "long read2 ce020 %lu %lu\n" , currcycle / cpucycleunit , currcycle );
-	CPU030T_BUS_EXTRA(addr, 4, false);
 	end_020_cycle();
-	if (cpu030t_enabled)
-		cpu030t_access(addr, 4, regs.ce020startcycle, regs.ce020endcycle, false);
 //fprintf ( stderr , "long read3 ce020 %lu %lu\n" , currcycle / cpucycleunit , currcycle );
 	return v;
 }
@@ -9867,7 +9861,8 @@ uae_u32 mem_access_delay_long_read_ce020 (uaecptr addr)
 uae_u32 mem_access_delay_longi_read_ce020 (uaecptr addr)
 {
 	uae_u32 v;
-	CPU030T_BUS_PRE(addr, 4, false);
+	if (cpu030t_enabled)
+		return cpu030t_fetch (addr, 4);
 	switch (ce_banktype[addr >> 16])
 	{
 	case CE_MEMBANK_CHIP16:
@@ -9897,15 +9892,15 @@ uae_u32 mem_access_delay_longi_read_ce020 (uaecptr addr)
 		v = get_longi (addr);
 		break;
 	}
-	CPU030T_BUS_EXTRA(addr, 4, false);
 	return v;
 }
 
 uae_u32 mem_access_delay_wordi_read_ce020 (uaecptr addr)
 {
 	uae_u32 v;
+	if (cpu030t_enabled)
+		return cpu030t_fetch (addr, 2);
 	start_020_cycle();
-	CPU030T_BUS_PRE(addr, 2, false);
 	switch (ce_banktype[addr >> 16])
 	{
 	case CE_MEMBANK_CHIP16:
@@ -9929,7 +9924,6 @@ uae_u32 mem_access_delay_wordi_read_ce020 (uaecptr addr)
 		 v = get_wordi (addr);
 		break;
 	}
-	CPU030T_BUS_EXTRA(addr, 2, false);
 	end_020_cycle();
 	return v;
 }
@@ -9937,9 +9931,9 @@ uae_u32 mem_access_delay_wordi_read_ce020 (uaecptr addr)
 uae_u32 mem_access_delay_word_read_ce020 (uaecptr addr)
 {
 	uae_u32 v;
-	int bussize = odd_on_port16(addr) ? 4 : 2;	/* two bus cycles, as a long */
+	if (cpu030t_enabled)
+		return cpu030t_read (addr, 2);
 	start_020_cycle();
-	CPU030T_BUS_PRE(addr, bussize, false);
 	switch (ce_banktype[addr >> 16])
 	{
 	case CE_MEMBANK_CHIP16:
@@ -9963,18 +9957,16 @@ uae_u32 mem_access_delay_word_read_ce020 (uaecptr addr)
 		 v = get_word (addr);
 		break;
 	}
-	CPU030T_BUS_EXTRA(addr, bussize, false);
 	end_020_cycle();
-	if (cpu030t_enabled)
-		cpu030t_access(addr, 2, regs.ce020startcycle, regs.ce020endcycle, false);
 	return v;
 }
 
 uae_u32 mem_access_delay_byte_read_ce020 (uaecptr addr)
 {
 	uae_u32 v;
+	if (cpu030t_enabled)
+		return cpu030t_read (addr, 1);
 	start_020_cycle();
-	CPU030T_BUS_PRE(addr, 1, false);
 	switch (ce_banktype[addr >> 16])
 	{
 	case CE_MEMBANK_CHIP16:
@@ -9990,25 +9982,21 @@ uae_u32 mem_access_delay_byte_read_ce020 (uaecptr addr)
 		v = get_byte (addr);
 		break;
 	}
-	CPU030T_BUS_EXTRA(addr, 1, false);
 	end_020_cycle();
-	if (cpu030t_enabled)
-		cpu030t_access(addr, 1, regs.ce020startcycle, regs.ce020endcycle, false);
 	return v;
 }
 
 void mem_access_delay_byte_write_ce020 (uaecptr addr, uae_u32 v)
 {
+	if (cpu030t_enabled) {
+		cpu030t_write (addr, 1, v);
+		return;
+	}
 	start_020_cycle();
-	CPU030T_BUS_PRE(addr, 1, true);
 	switch (ce_banktype[addr >> 16])
 	{
 	case CE_MEMBANK_CHIP16:
 	case CE_MEMBANK_CHIP32:
-		/* a later part of a misaligned write under the MMU: the wait
-		 * between the halves of mem_access_delay_long_write_ce020() */
-		if (cpu030t_split > 1)
-			stram_write_gap (addr);
 		wait_cpu_cycle_write_ce020 (addr, 0, v);
 		break;
 	case CE_MEMBANK_FAST16:
@@ -10020,29 +10008,23 @@ void mem_access_delay_byte_write_ce020 (uaecptr addr, uae_u32 v)
 		put_byte (addr, v);
 	break;
 	}
-	CPU030T_BUS_EXTRA(addr, 1, true);
 	end_020_cycle();
-	if (cpu030t_enabled)
-		cpu030t_access(addr, 1, regs.ce020startcycle, regs.ce020endcycle, true);
 }
 
 void mem_access_delay_word_write_ce020 (uaecptr addr, uae_u32 v)
 {
-	int bussize = odd_on_port16(addr) ? 4 : 2;	/* two bus cycles, as a long */
+	if (cpu030t_enabled) {
+		cpu030t_write (addr, 2, v);
+		return;
+	}
 
 	start_020_cycle();
-	CPU030T_BUS_PRE(addr, bussize, true);
 	switch (ce_banktype[addr >> 16])
 	{
 	case CE_MEMBANK_CHIP16:
 	case CE_MEMBANK_CHIP32:
-		/* a later part of a misaligned write under the MMU: the wait
-		 * between the halves of mem_access_delay_long_write_ce020() */
-		if (cpu030t_split > 1)
-			stram_write_gap (addr);
 		if ((addr & 3) == 3 || odd_on_port16(addr)) {
 			wait_cpu_cycle_write_ce020 (addr + 0, 0, (v >> 8) & 0xff);
-			stram_write_gap (addr);
 			wait_cpu_cycle_write_ce020 (addr + 1, 0, (v >> 0) & 0xff);
 		} else {
 			wait_cpu_cycle_write_ce020 (addr + 0, 1, v);
@@ -10060,29 +10042,26 @@ void mem_access_delay_word_write_ce020 (uaecptr addr, uae_u32 v)
 		put_word (addr, v);
 	break;
 	}
-	CPU030T_BUS_EXTRA(addr, bussize, true);
 	end_020_cycle();
-	if (cpu030t_enabled)
-		cpu030t_access(addr, 2, regs.ce020startcycle, regs.ce020endcycle, true);
 }
 
 void mem_access_delay_long_write_ce020 (uaecptr addr, uae_u32 v)
 {
+	if (cpu030t_enabled) {
+		cpu030t_write (addr, 4, v);
+		return;
+	}
 	start_020_cycle();
-	CPU030T_BUS_PRE(addr, 4, true);
 	switch (ce_banktype[addr >> 16])
 	{
 	case CE_MEMBANK_CHIP16:
 		if (addr & 1) {
 			wait_cpu_cycle_write_ce020 (addr + 0, 0, (v >> 24) & 0xff);
-			stram_write_gap (addr);
 			wait_cpu_cycle_write_ce020 (addr + 1, 1, (v >>  8) & 0xffff);
-			stram_write_gap (addr);
 			wait_cpu_cycle_write_ce020 (addr + 3, 0, (v >>  0) & 0xff);
 			break;
 		}
 		wait_cpu_cycle_write_ce020 (addr + 0, 1, (v >> 16) & 0xffff);
-		stram_write_gap (addr);
 		wait_cpu_cycle_write_ce020 (addr + 2, 1, (v >>  0) & 0xffff);
 		break;
 	case CE_MEMBANK_CHIP32:
@@ -10108,10 +10087,7 @@ void mem_access_delay_long_write_ce020 (uaecptr addr, uae_u32 v)
 		put_long (addr, v);
 		break;
 	}
-	CPU030T_BUS_EXTRA(addr, 4, true);
 	end_020_cycle();
-	if (cpu030t_enabled)
-		cpu030t_access(addr, 4, regs.ce020startcycle, regs.ce020endcycle, true);
 }
 
 
@@ -10235,11 +10211,13 @@ static void fill_icache030(uae_u32 addr)
 #endif
 		if (currprefs.cpu_cycle_exact) {
 			regs.ce020memcycle_data = false;
-			start_020_cycle_prefetch(false);
-			data = icache_fetch(addr);
-			end_020_cycle_prefetch(false);
-			if (cpu030t_enabled)
-				cpu030t_fetch(regs.ce020startcycle, regs.ce020endcycle);
+			if (cpu030t_enabled) {
+				data = icache_fetch(addr);	/* (cpu030_timing.c times the fetches) */
+			} else {
+				start_020_cycle_prefetch(false);
+				data = icache_fetch(addr);
+				end_020_cycle_prefetch(false);
+			}
 		} else {
 			data = icache_fetch(addr);
 		}
@@ -10292,7 +10270,7 @@ static void fill_icache030(uae_u32 addr)
 								c->data[i] = get_longi(baddr + i * 4);
 								c->valid[i] = true;
 
-								if (currprefs.cpu_cycle_exact)
+								if (currprefs.cpu_cycle_exact && !cpu030t_enabled)
 									do_cycles_ce020_mem(1 * (CPU020_MEM_CYCLE - 1), c->data[i]);
 							}
 						} CATCH (prb) {
@@ -10305,7 +10283,7 @@ static void fill_icache030(uae_u32 addr)
 							c->data[i] = get_longi(baddr + i * 4);
 							c->valid[i] = true;
 
-							if (currprefs.cpu_cycle_exact)
+							if (currprefs.cpu_cycle_exact && !cpu030t_enabled)
 								do_cycles_ce020_mem(1 * (CPU020_MEM_CYCLE - 1), c->data[i]);
 						}
 					}
@@ -10499,7 +10477,9 @@ static void dcache030_maybe_burst(uaecptr addr, struct cache030 *c, int lws, uae
 						c->data[i] = get_long(baddr + i * 4);
 						c->valid[i] = true;
 
-						if (currprefs.cpu_cycle_exact)
+						if (cpu030t_enabled)
+							cpu030t_burst(CPU020_MEM_CYCLE - 1);
+						else if (currprefs.cpu_cycle_exact)
 							do_cycles_ce020_mem(1 * (CPU020_MEM_CYCLE - 1), c->data[i]);
 					}
 				} CATCH (prb) {
@@ -10512,7 +10492,9 @@ static void dcache030_maybe_burst(uaecptr addr, struct cache030 *c, int lws, uae
 					c->data[i] = get_long(baddr + i * 4);
 					c->valid[i] = true;
 
-					if (currprefs.cpu_cycle_exact)
+					if (cpu030t_enabled)
+						cpu030t_burst(CPU020_MEM_CYCLE - 1);
+					else if (currprefs.cpu_cycle_exact)
 						do_cycles_ce020_mem(1 * (CPU020_MEM_CYCLE - 1), c->data[i]);
 				}
 			}
@@ -10701,15 +10683,19 @@ static uae_u32 read_dcache030 (uaecptr addr, uae_u32 size, uae_u32 fc)
 	uae_u32 val;
 	regs.fc030 = fc;
 
+	if (cpu030t_placing)
+		cpu030t_operand(addr, 1 << size);
 	if (!read_dcache030_2(addr, size, &val)) {
 		// read from memory, data cache is disabled or inhibited.
 		if (size == 2)
-			return dcache_lget(addr);
+			val = dcache_lget(addr);
 		else if (size == 1)
-			return dcache_wget(addr);
+			val = dcache_wget(addr);
 		else
-			return dcache_bget(addr);
+			val = dcache_bget(addr);
 	}
+	if (cpu030t_placing)
+		cpu030t_operand_done(val);
 	return val;
 }
 

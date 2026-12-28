@@ -38,6 +38,8 @@ const char Cycles_fileid[] = "Hatari cycles.c";
 #include "cycles.h"
 #include "ioMem.h"
 #include "hatari-glue.h"
+#include "newcpu.h"
+#include "cpu030_timing.h"
 
 
 int	nCyclesMainCounter;			/* Main cycles counter since previous Cycles_UpdateCounters() */
@@ -133,7 +135,7 @@ int Cycles_GetInternalCycleOnReadAccess(void)
 	/* (see mem_access_delay_XXX_read() in cpu_prefetch.h and wait_cpu_cycle_read() in custom.c) */
 	else if ( CpuRunCycleExact )
 	{
-		AddCycles = currcycle*2/CYCLE_UNIT + 4;
+		AddCycles = currcycle*2/CYCLE_UNIT + ( cpu030t_in_access ? 1 : 4 );	/* (cpu030_timing.c calls on the last clock) */
 	}
 	else							/* BUS_MODE_CPU */
 	{
@@ -179,7 +181,7 @@ int Cycles_GetInternalCycleOnWriteAccess(void)
 	/* (see mem_access_delay_XXX_write() in cpu_prefetch.h and wait_cpu_cycle_write() in custom.c) */
 	else if ( CpuRunCycleExact )
 	{
-		AddCycles = currcycle*2/CYCLE_UNIT + 4;
+		AddCycles = currcycle*2/CYCLE_UNIT + ( cpu030t_in_access ? 1 : 4 );	/* (cpu030_timing.c calls on the last clock) */
 	}
 	else							/* BUS_MODE_CPU */
 	{

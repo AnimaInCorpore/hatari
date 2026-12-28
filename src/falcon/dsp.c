@@ -31,6 +31,7 @@
 #include "cycles.h"
 #include "cycInt.h"
 #include "m68000.h"
+#include "../cpu/cpu030_timing.h"
 
 #if ENABLE_DSP_EMU
 #include "debugdsp.h"
@@ -60,6 +61,7 @@ static const char* x_ext_memory_addr_name[] = {
 
 static int32_t save_cycles;
 static int dsp_clock_carry;	/* half a DSP clock left over with a 32 MHz cpu, see DSP_Run() */
+static int dsp_ahead;		/* DSP clocks it has run into the current cpu instruction, see DSP_CatchUp() */
 
 /* PC-range cycle profiler. MEASUREMENT INSTRUMENT -- see hatari.md.
  * HATARI_DSP_PCPROF="lo-hi,lo-hi,..." (hex P addresses, inclusive, up to 24
@@ -326,6 +328,7 @@ void DSP_Init(void)
 	dsp56k_init_cpu();
 	save_cycles = 0;
 	dsp_clock_carry = 0;
+	dsp_ahead = 0;
 #endif
 }
 
@@ -352,6 +355,7 @@ void DSP_Reset(void)
 	DSP_TriggerHostInterrupt ( 0 );				/* Clear HREQ */
 	save_cycles = 0;
 	dsp_clock_carry = 0;
+	dsp_ahead = 0;
 #endif
 }
 
@@ -399,12 +403,9 @@ void DSP_MemorySnapShot_Capture(bool bSave)
 #endif
 }
 
-/**
- * Run DSP for certain cycles
- */
-void DSP_Run(int nHostCycles)
-{
 #if ENABLE_DSP_EMU
+static void DSP_RunCycles(int nHostCycles)
+{
 	if ( nHostCycles == 0 )
 		return;
 
@@ -464,7 +465,46 @@ void DSP_Run(int nHostCycles)
 				DSP_PcProfAccount(pc, dsp_core.instr_cycle);
 		}
 	}
+}
+#endif
 
+/**
+ * Run DSP for certain cycles
+ */
+void DSP_Run(int nHostCycles)
+{
+#if ENABLE_DSP_EMU
+	if ( dsp_ahead )
+	{
+		nHostCycles -= dsp_ahead;
+		dsp_ahead = nHostCycles < 0 ? -nHostCycles : 0;
+		if ( nHostCycles <= 0 )
+			return;
+	}
+	DSP_RunCycles ( nHostCycles );
+#endif
+}
+
+/**
+ * The cpu is at a host port register : bring the DSP to this clock. The DSP
+ * runs after each cpu instruction, so a word written at the end of a MOVE.L
+ * used to reach it 12 clocks (24 of its own) before the 68030 had sent it, and
+ * a status read saw the state from before the instruction. Only the timing
+ * model (cpu030_timing.c) knows the clock of an access.
+ */
+static void DSP_CatchUp(void)
+{
+#if ENABLE_DSP_EMU
+	int cycles;
+
+	if ( !cpu030t_enabled || !bDspEnabled )
+		return;
+	cycles = 2 * ( currcycle * 2 / CYCLE_UNIT ) - dsp_ahead;
+	if ( cycles > 0 )
+	{
+		dsp_ahead += cycles;
+		DSP_RunCycles ( cycles );
+	}
 #endif
 }
 
@@ -1057,10 +1097,10 @@ void DSP_SsiTransmit_SCK(void)
  * on the access pattern. This table was calibrated against DSPBench with the
  * DSP clock fix applied: the emulator-side model MB/s = K/(C + W) fits every
  * sweep point to <0.5 %, and these totals put the raw and TX tests on
- * 93-103 % of hardware. The RX-loop family stays low (70-90 %): those loops
- * demand near-zero wait states, i.e. the CE core over-charges the loops
- * themselves (suspected: no posted-write overlap for STRam writes between IO
- * reads). Do not compensate for that here -- it would break the TX family.
+ * 93-103 % of hardware. The RX-loop family stays low (70-90 %), because the
+ * bare core cannot overlap those loops. The table is for that bare core only:
+ * with the 68030 timing model (cpu030_timing.c, the default on a Falcon) the
+ * model gives the bus cycle its length and what is charged here is not used.
  * CALIBRATION KNOBS, overridable from the environment: HATARI_DSP_WS_R1, _R2,
  * _R4, _W1, _W2, _W4. See hatari.md. */
 static int DSP_HostPort_WS_Read[3]  = { 3, 7, 10 };	/* byte, word, long */
@@ -1100,6 +1140,7 @@ void DSP_HandleReadAccess(void)
 	uint8_t value;
 	bool multi_access = false;
 
+	DSP_CatchUp();
 	for (addr = IoAccessBaseAddress; addr < IoAccessBaseAddress+nIoMemAccessSize; addr++)
 	{
 #if ENABLE_DSP_EMU
@@ -1127,6 +1168,7 @@ void DSP_HandleWriteAccess(void)
 	uint32_t addr;
 	bool multi_access = false;
 
+	DSP_CatchUp();
 	for (addr = IoAccessBaseAddress; addr < IoAccessBaseAddress+nIoMemAccessSize; addr++)
 	{
 #if ENABLE_DSP_EMU

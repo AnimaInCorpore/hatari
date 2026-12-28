@@ -127,6 +127,7 @@ const char Blitter_fileid[] = "Hatari blitter.c";
 #include "hatari-glue.h"
 #include "falcon/dsp.h"
 #include "combel.h"
+#include "cpu/cpu030_timing.h"
 #include <string.h>
 
 
@@ -280,6 +281,7 @@ static void	Blitter_Set_Line_IRQ_MFP ( uint8_t bit );
  * Reset all blitter variables
  */
 static void	Blitter_CPU030_Reset ( void );
+static void	Blitter_CPU030_StartAfter ( int cycles );
 
 void Blitter_Reset ( void )
 {
@@ -480,8 +482,8 @@ static void Blitter_FlushCycles(void)
 /* Falcon Blitter timing, defined below Blitter_ReadWord's comment */
 static int	Blitter_Falcon_Init;
 static int	Blitter_Falcon_Acc;
-static int	Blitter_Falcon_StartCycles;
 static int	Blitter_Falcon_AccessCycles ( uint32_t addr );
+static int	Blitter_Falcon_FirstWord ( void );
 
 static void Blitter_BusArbitration ( int RequestBusMode )
 {
@@ -494,7 +496,10 @@ static void Blitter_BusArbitration ( int RequestBusMode )
 		{
 			if ( Blitter_Falcon_Init < 0 )
 				Blitter_Falcon_AccessCycles ( 0 ), Blitter_Falcon_Acc = 0;	/* (reads the knobs) */
-			cycles += Blitter_Falcon_StartCycles;
+			if ( cpu030t_enabled )
+				cycles = Blitter_Falcon_FirstWord ();
+			else
+				cycles += 7;
 		}
 		if ( ConfigureParams.System.nMachineType == MACHINE_MEGA_STE )
 		{
@@ -507,6 +512,9 @@ static void Blitter_BusArbitration ( int RequestBusMode )
 	else						/* Bus is requested by the cpu */
 	{
 		cycles = 4;				/* Always 4 cycles (even for MegaSTE) */
+		if ( cpu030t_enabled && Config_IsMachineFalcon() )
+			cycles = 2;			/* the cpu's address strobe falls 3 or 4 clocks after the blitter's last one */
+							/* has risen, and that rises 1.5 clocks before the word's 5 are over */
 // fprintf ( stderr , "blitter bus end pc %x %x cyc=%d\n" , M68000_GetPC() , M68000_InstrPC , cycles );
 	}
 
@@ -526,21 +534,18 @@ static void Blitter_BusArbitration ( int RequestBusMode )
  */
 /*-----------------------------------------------------------------------*/
 /**
- * Falcon: CPU cycles one Blitter bus access holds the bus.  Measured on a
- * Falcon030 with F030Arcade's f030probe (2026-11-23, TOS 4.02, the desktop's
- * 640x400 16-colour RGB mode): 5.65 cycles per word for fill and clear, 11.25
- * for a copy (read + write), 16.90 for XOR (two reads + write) -- a uniform
- * cost per access, where the STE's 4 gave 4.00 / 8.05 / 12.05.  With the
- * Blitter clock at 8 MHz ($FFFF8007 bit 2 clear) a copy costs 17.80.  The
- * Blitter ranks below video at COMBEL, so an access also waits out a Videl
- * refill.  The base values are in eighths of a cycle and spread by an
- * accumulator; HATARI_F030_BLIT=fast8,slow8,cpu8,start overrides them (cpu8:
- * the 68030 at 8 MHz, $FFFF8007 bit 0 clear, copy 18.10 per word; start: clocks a
- * launch's bus request costs beyond the STE's 4, fitted to the probe's
- * 1-word launches, 3).
+ * Falcon: CPU cycles one Blitter bus access holds the bus.  A logic analyzer
+ * shows exactly 5 for every word read or written, where the STE takes 4.  The
+ * ST-RAM is busy for 4 of them, and what else wants it (a Videl burst, a
+ * refresh, DMA sound) goes before the Blitter's next word: together that is the
+ * 5.65 cycles a word for fill and clear, 11.25 for a copy and 16.90 for XOR that
+ * F030Arcade's f030probe measured on another Falcon (2026-11-23, TOS 4.02, 640x400
+ * in 16 colours on RGB).  With the Blitter clock at 8 MHz ($FFFF8007 bit 2
+ * clear) a copy costs 17.80 there.  In sixteenths of a cycle, spread by an
+ * accumulator; HATARI_F030_BLIT=fast,slow,cpu8 overrides them (cpu8:
+ * the 68030 at 8 MHz, $FFFF8007 bit 0 clear, copy 18.10 per word).
  */
-static int	Blitter_Falcon_Eighths[3] = { 42, 67, 31 };	/* 16 MHz Blitter, 8 MHz Blitter, 8 MHz CPU bus: fitted */
-static int	Blitter_Falcon_StartCycles = 3;			/* bus request on a launch, beyond the STE's 4 */
+static int	Blitter_Falcon_16ths[3] = { 80, 128, 64 };	/* 16 MHz Blitter, 8 MHz Blitter, 8 MHz CPU bus */
 static int	Blitter_Falcon_Acc;
 static int	Blitter_Falcon_Init = -1;
 
@@ -552,19 +557,43 @@ static int Blitter_Falcon_AccessCycles ( uint32_t addr )
 	{
 		const char *env = getenv ( "HATARI_F030_BLIT" );
 		if ( env )
-			sscanf ( env , "%d,%d,%d,%d" , &Blitter_Falcon_Eighths[0] , &Blitter_Falcon_Eighths[1] ,
-				 &Blitter_Falcon_Eighths[2] , &Blitter_Falcon_StartCycles );
+			sscanf ( env , "%d,%d,%d" , &Blitter_Falcon_16ths[0] , &Blitter_Falcon_16ths[1] ,
+				 &Blitter_Falcon_16ths[2] );
 		Blitter_Falcon_Init = 1;
 	}
 	slow = ( IoMem_ReadByte ( 0xff8007 ) & 0x04 ) ? 0 : 1;
 	if ( ( IoMem_ReadByte ( 0xff8007 ) & 0x01 ) == 0 )
 		slow = 2;		/* CPU at 8 MHz: the bus runs at its pace (copy 18.10 per word) */
-	if ( Combel_StRam_Contended )
+	if ( cpu030t_enabled && addr < STRamEnd )
+		stall = cpu030t_blitter_wait ( CyclesGlobalClockCounter , Blitter_Falcon_16ths[ slow ] / 16 - 1 );
+	else if ( Combel_StRam_Contended )
 		stall = Combel_StRam_Stall ( CyclesGlobalClockCounter , addr );
-	Blitter_Falcon_Acc += Blitter_Falcon_Eighths[ slow ];
-	n = Blitter_Falcon_Acc >> 3;
-	Blitter_Falcon_Acc &= 7;
+	Blitter_Falcon_Acc += Blitter_Falcon_16ths[ slow ];
+	n = Blitter_Falcon_Acc >> 4;
+	Blitter_Falcon_Acc &= 15;
 	return n + ( stall > 0 ? stall : 0 );
+}
+
+/**
+ * Falcon: clocks from now, the end of an instruction, to the Blitter's first word.
+ * A logic analyzer shows the bus request half a clock after the cpu's last bus
+ * cycle, the grant 2.5 clocks later, its acknowledge 1.5 behind that and the first
+ * word 5 later: 9.5 clocks from the rise of the cpu's address strobe, which is a
+ * clock before that cycle is over for the timing model.  A launch by a register
+ * write takes one more.  When the cpu had another cycle to do as the request fell,
+ * that one comes first and the grant is waiting at its end: 7.5 clocks.
+ * The instruction itself may have ended behind its last bus cycle (a poll of BUSY
+ * with btst) or before it (a write).
+ */
+static int Blitter_Falcon_FirstWord ( void )
+{
+	int	over = BlitterState.CountBusCpu - BLITTER_NONHOG_BUS_CPU;	/* < 0: launched, not resumed */
+	int64_t	cycles = (int64_t)( cpu030t_bus_free () - CyclesGlobalClockCounter );
+
+	Blitter_Falcon_Acc += 8;			/* the half clock, every other time */
+	cycles += ( over < 0 ? 9 : over == 0 ? 8 : 6 ) + ( Blitter_Falcon_Acc >> 4 );
+	Blitter_Falcon_Acc &= 15;
+	return cycles < 0 ? 0 : cycles > 64 ? 64 : (int)cycles;
 }
 
 static uint16_t Blitter_ReadWord(uint32_t addr)
@@ -1107,20 +1136,35 @@ void	Blitter_CPU030_BusAccess ( void )
 }
 
 /**
- * Called by the cpu emulation at the end of an instruction of 'cycles' cycles
- * while Blitter_CPU030_Active != 0 : return the cycles to count
+ * Start the blitter 'cycles' cycles from now. With the 68030 timing model it starts
+ * at the end of the running instruction, whatever the instruction takes : the model
+ * keeps the bus's own time, so the pass begins behind the write that launched it and
+ * the cpu's next bus access waits for its end. (A poll of BUSY behind the launch
+ * reads 0 the first time on a Falcon : f030probe's blit.l.copy.1x1.poll.)
  */
-/**
- * Falcon, non-hog: one 68030 bus access during the cpu's turn.  After 64 the
- * Blitter takes the bus back.
- */
-void	Blitter_CPU030_BusCount ( void )
+static void	Blitter_CPU030_StartAfter ( int cycles )
 {
-	if ( ++BlitterState.CountBusCpu >= BLITTER_NONHOG_BUS_CPU )
+	if ( cpu030t_enabled )
+		cycles = -(int)( currcycle / cpucycleunit );
+	CycInt_AddRelativeInterrupt ( cycles, INT_CPU_CYCLE, INTERRUPT_BLITTER );
+}
+
+/**
+ * Falcon, non-hog: the 68030 runs 'cycles' bus cycles (a long word on a 16 bit
+ * port is two) during its turn.  After 64 the Blitter takes the bus back; what the
+ * running instruction still has to do comes first.  A Falcon lets only the one
+ * cycle through that is due when the request falls (65 of the cpu's, then 63 of the
+ * Blitter's): the timing model takes the others off the cpu's next turn.
+ */
+void	Blitter_CPU030_BusCount ( int cycles )
+{
+	int	before = BlitterState.CountBusCpu;
+
+	BlitterState.CountBusCpu += cycles;
+	if ( before < BLITTER_NONHOG_BUS_CPU && BlitterState.CountBusCpu >= BLITTER_NONHOG_BUS_CPU )
 	{
-		Blitter_CPU030_CountBus = 0;
 		CycInt_RemovePendingInterrupt ( INTERRUPT_BLITTER );
-		CycInt_AddRelativeInterrupt ( 4, INT_CPU_CYCLE, INTERRUPT_BLITTER );
+		Blitter_CPU030_StartAfter ( 4 );
 	}
 }
 
@@ -1169,6 +1213,7 @@ int	Blitter_CPU030_InstrEnd ( int cycles )
 static void Blitter_Start(void)
 {
 int FrameCycles, HblCounterVideo, LineCycles;
+int CountCpuOver = 0;
 Video_GetPosition ( &FrameCycles , &HblCounterVideo , &LineCycles );
 
 //fprintf ( stderr , "blitter start %d video_cyc=%d %d@%d\n" , nCyclesMainCounter , FrameCycles , LineCycles, HblCounterVideo );
@@ -1186,9 +1231,16 @@ Video_GetPosition ( &FrameCycles , &HblCounterVideo , &LineCycles );
 	BlitterState.CountBusBlitter = 0;
 	if ( Blitter_HOG_CPU_BusCountError )
 		BlitterState.CountBusBlitter++;				/* Bug in the blitter : count 1 CPU access as a blitter access */
+	else if ( cpu030t_enabled && Config_IsMachineFalcon() && BlitterState.CountBusCpu > BLITTER_NONHOG_BUS_CPU )
+	{
+		BlitterState.CountBusBlitter++;				/* The same bug on Falcon */
+		CountCpuOver = BlitterState.CountBusCpu - BLITTER_NONHOG_BUS_CPU - 1;
+	}
 
 	/* Bus arbitration */
 	Blitter_BusArbitration ( BUS_MODE_BLITTER );
+	if ( Config_IsMachineFalcon() )
+		BlitterState.CountBusCpu = 0;
 	BlitterPhase = BLITTER_PHASE_RUN_TRANSFER;
 
 	/* Busy=1, set line to high/1 and clear interrupt */
@@ -1245,9 +1297,13 @@ Video_GetPosition ( &FrameCycles , &HblCounterVideo , &LineCycles );
 			 * by Blitter_CPU030_BusCount().  A Falcon030 polling BUSY with
 			 * btst between non-hog turns: 40.2 cycles per copied word, where
 			 * a flat 256-cycle turn gave 19.6 (f030probe, 2026-11-23). */
-			BlitterState.CountBusCpu = 0;
+			BlitterState.CountBusCpu = CountCpuOver;
 			Blitter_CPU030_CountBus = 1;
-			CycInt_AddRelativeInterrupt ( BLITTER_F030_NONHOG_CAP, INT_CPU_CYCLE, INTERRUPT_BLITTER );
+			/* (without the timing model some accesses are not counted; a
+			 * Falcon has no limit: 0.18 words / ms are copied while the cpu
+			 * stays in its cache, FALCREF 2.2) */
+			if ( !cpu030t_enabled )
+				CycInt_AddRelativeInterrupt ( BLITTER_F030_NONHOG_CAP, INT_CPU_CYCLE, INTERRUPT_BLITTER );
 		}
 		else
 		{
@@ -1777,7 +1833,8 @@ void Blitter_Control_WriteByte(void)
 				}
 
 				/* Non 68000 CE mode : start blitting after the end of current instruction */
-				CycInt_AddRelativeInterrupt( CurrentInstrCycles+WaitStateCycles, INT_CPU_CYCLE, INTERRUPT_BLITTER);
+				BlitterState.CountBusCpu = 0;
+				Blitter_CPU030_StartAfter ( CurrentInstrCycles+WaitStateCycles );
 			}
 		}
 	}

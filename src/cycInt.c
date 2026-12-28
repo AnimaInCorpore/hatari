@@ -113,7 +113,8 @@ static void (* const pIntHandlerFunctions[MAX_INTERRUPTS])(void) =
 	SCC_InterruptHandler_TX_RX_B,
 	SCC_InterruptHandler_RX_B,
 	HDC_ACSI_InterruptHandler_Update,
-	MC146818_InterruptHandler_PeriodicTimer
+	MC146818_InterruptHandler_PeriodicTimer,
+	Video_InterruptHandler_FalconHBL
 };
 
 /* Event timer structure - keeps next timer to occur in structure so don't need

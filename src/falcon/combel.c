@@ -17,61 +17,72 @@
 
   Video service works by request, not by schedule: Videl drains its FIFO at
   the pixel rate, asserts VREQ when it needs more, and COMBEL answers by
-  driving VLD and moving COMBEL_REFILL_LONGS 32-bit words out of ST-RAM.  The
-  video address counter lives in COMBEL, not in Videl.
+  driving VLD and moving a burst of 32-bit words out of ST-RAM.  The video
+  address counter lives in COMBEL, not in Videl.
 
   What is modelled here
   ---------------------
-  The FIFO refill loop, in closed form.  Videl's drain rate is constant across
-  a line, so VREQ is periodic with a period of exactly one refill unit's worth
-  of pixel time, and the schedule can be answered per access with no event
-  queue and no drift.  Two consequences of the request model that a
-  "reserve a burst at the first visible pixel" model does not get for free
-  fall out of it:
+  The FIFO, as the list of bursts one line takes.  It is two bursts of 17 long
+  words long.  Both halves are filled back to back before Videl begins to drain
+  it, then each is refilled as soon as it is empty; the last burst of a line is
+  as short as what is left of the line.  (The Videl asks once more for each half
+  it empties after that; the request stands until the display ends and is never
+  served.)  Three sources agree on it:
+   - a logic analyzer on a Falcon030 (redpixel's captures,
+     https://www.atari-forum.com/viewtopic.php?t=45254).  In 640x480 in 256
+     colours every line has nine bursts of 17 long words and one of 7, 0, 25.0
+     and 93.9 clocks of 16 MHz behind the first and then every 43.33, the time
+     17 long words are shown.  Each keeps ST-RAM for its long words and five
+     clocks more, so three are left between the first two: an access that waited
+     gets in.  VREQ in 320x200 and 640x400i in 256 colours, ST medium and on a
+     mono monitor has the same pattern: the first burst comes at HDB, the second
+     25 to 26 clocks later, the third 17 long words into the display.  (A burst
+     that crosses a 4 KB page of the DRAM takes three clocks more.  That is one
+     in 80, and not modelled.);
+   - the video counter of two Falcon030 (FALCREF 2.2, $ff8209 sampled along
+     160-byte lines in 15 kHz modes).  It is on to the next long word and moves
+     in steps of eight bytes: 72 behind the first burst, 144 behind the second,
+     160 at the end, 24.6 samples of 13.8 clocks later;
+   - where in the line reads of ST-RAM get dearer (f030probe's "prof" rows,
+     eight modes on another Falcon).
+  A line-doubled mode fetches a source line for each of the two lines that show
+  it, there is no line buffer:
+   - NemBench reads ST-RAM as fast in VGA 320x240 truecolor, doubled (3.706
+     MB/s), as in 320x480 truecolor (3.677) or 640x480 in 256 colours (3.708),
+     on a Falcon with a CT63.  With the bursts below its 320x240 rows in 16
+     colours, 256 colours and truecolor all give 5.9 MB/s for a dark screen;
+     one fetch for two lines would leave the last one 4.8;
+   - the video counter goes back to the line's address for the second showing
+     (FALCREF 2.2, "line doubling switched in the picture").
+  Published shares of the bus that count such a line once are too low.
 
-   - the first refill of a line lands *before* the first visible pixel, since
-     the FIFO must hold data before the display pipeline consumes any;
-   - a line-doubled mode fetches its source line once, not twice.  mikro
-     measured line doubling costing only a few percent, not the doubling a
-     displayed-pixel bandwidth model predicts, so the demand Videl reports is
-     in source lines and the refills for one source line are spread across the
-     scan lines it feeds.
+  videl.c takes the video counter from this list.
 
-  What is not modelled yet
-  ------------------------
-   - The other three clients.  DMA sound, refresh and the Blitter take slots
-     on real hardware; the priority order above is the shape their arbitration
-     should take, but nothing measured sizes them yet (items D5 and E1 of
-     F030Arcade's docs/falcon-timing-probe.md).
+  What is not modelled
+  --------------------
+   - The other three clients here.  DMA sound, refresh and the Blitter's words
+     are placed on ST-RAM's time line in cpu/cpu030_timing.c, between the
+     68030's own bus cycles; it asks this file for the display's bursts.
+   - A burst that had to wait for the bus (a CPU cycle that had begun) moves
+     none of the others, and the video counter does not show it.
    - FIFO starvation as a *visible* effect.  A mode that outruns the memory
      subsystem is detected and logged here, but the display is still drawn as
      if the data had arrived.
-   - Half-line Videl timing.  Hatari's Falcon video engine counts whole lines
-     and, for VGA, half as many lines per frame as the Videl does.  The line
-     period below is therefore taken from the Videl registers rather than from
-     that grid, so the refill rate does not inherit the error; only the phase
-     against the frame start does.
-   - The video address counter following the fetches, and the CLK32 domain as
-     a domain of its own.  Everything here is in emulated CPU cycles (19 of
-     them at 16 MHz being the 38 CLK32 ticks COMBEL and Videl actually share).
+   - The CLK32 domain as a domain of its own.  Everything here is in emulated
+     CPU cycles.
 
   Acceptance
   ----------
-  Two published bandwidth figures, derived independently of each other and of
-  this code, fall out of the constants above:
+  The bursts give a little more than two published figures, whose authors call
+  them approximate:
 
    - Czuba (CT2 technical notes) puts 640x480 in 2 colours at 60 Hz at about
-     4% of ST-RAM.  The model: 80 bytes per line is 20 longs, 2 refills, 23
-     cycles of a 448-cycle line over 400 of 501 lines = 4.1% of the frame.
+     4% of ST-RAM.  The model: 80 bytes per line is 20 longs, 30 cycles of a
+     510-cycle line over 480 of 525 lines = 5.4% of the frame.
    - mikro puts 320x240 truecolor at 16.1%.  The model: 640 bytes per line is
-     160 longs, 10 refills, 179 cycles of a 512-cycle VGA line over 240 of
-     525 lines = 16.0% of the frame.
-
-  Neither is a measurement of this machine.  E1 in F030Arcade's
-  docs/falcon-timing-probe.md is; until it runs, note that in the mode the
-  2026-09-02 hardware session used (RGB, the desktop's ST-low) this model
-  predicts only ~0.3 cycles of mean stall per ST-RAM access, so it is not
-  what closes dspmark's 2-cycle ST-RAM gap.  That gap is WP7's.
+     160 longs, 210 cycles of a 510-cycle VGA line over 240 of 525 lines
+     = 18.8% of the frame.  (Both count each source line once.  A VGA monitor
+     shows this mode line-doubled, which costs twice as much.)
 */
 
 const char Combel_fileid[] = "Hatari combel.c";
@@ -82,22 +93,24 @@ const char Combel_fileid[] = "Hatari combel.c";
 #include "combel.h"
 #include "configuration.h"
 #include "log.h"
+#include "m68000.h"
 #include "stMemory.h"
 #include "video.h"
 
 
-/* Refill schedule, derived from the demand Videl reports. */
+#define MAX_BURSTS	32		/* 1023 words a line are 29 */
+
+/* The bursts, derived from the demand Videl reports. */
 static struct {
+	bool     valid;
 	uint32_t line_cycles;		/* CPU cycles in one Videl scan line */
 	uint32_t first_line;		/* first scan line that consumes source data */
-	uint32_t scan_lines;		/* scan lines over which source data is read */
-	uint32_t group_cycles;		/* cycles one source line's refills span */
-	uint32_t refills;		/* refills serving one source line */
-	uint32_t period;		/* cycles between two VREQs */
-	uint32_t lines_per_group;	/* scan lines one source line feeds */
-	uint32_t start;			/* cycles into the group before the first refill */
-	uint32_t refill_cycles;		/* cycles a full refill holds ST-RAM */
-	uint32_t last_cycles;		/* cycles the trailing, short refill holds it */
+	uint32_t lines;			/* scan lines that show data */
+	int32_t  first;			/* a line's first burst, from the line's start */
+	uint32_t bursts;		/* bursts serving one line */
+	uint32_t at[MAX_BURSTS];	/* when each comes, from the first one */
+	uint32_t clocks[MAX_BURSTS];	/* cycles it holds ST-RAM */
+	uint32_t longs[MAX_BURSTS + 1];	/* long words fetched before it */
 	uint32_t ram_limit;		/* accesses below this address reach ST-RAM */
 	bool     starving;		/* demand outruns what COMBEL can supply */
 	uint64_t stall_calls;		/* ST-RAM accesses that consulted the schedule */
@@ -106,6 +119,7 @@ static struct {
 } Combel;
 
 bool Combel_StRam_Contended;
+uint32_t Combel_Serial;			/* counts the changes of the schedule */
 
 
 void Combel_Reset(void)
@@ -116,204 +130,287 @@ void Combel_Reset(void)
 
 
 /**
- * Videl is not asking for data (blanked, no display, or contention disabled).
+ * Videl is not asking for data (blanked, no display).
  */
 void Combel_Video_Idle(void)
 {
-	if (Combel_StRam_Contended)
+	if (Combel.valid)
+	{
 		LOG_TRACE(TRACE_VIDEL, "COMBEL: video idle, ST-RAM contention off\n");
+		Combel_Serial++;
+	}
+	Combel.valid = false;
 	Combel_StRam_Contended = false;
 }
 
 
+/* Clocks a burst of 'longs' long words holds ST-RAM, at the CPU's speed; 'per':
+ * 17 of them at 16 MHz. */
+static uint32_t Combel_BurstClocks(uint32_t longs, int per)
+{
+	int n = per > COMBEL_REFILL_LONGS ? (int)longs + per - COMBEL_REFILL_LONGS
+					  : ((int)longs * per + COMBEL_REFILL_LONGS / 2) / COMBEL_REFILL_LONGS;
+
+	return ((uint32_t)n << nCpuFreqShift) >> 1;
+}
+
+
 /**
- * Take Videl's data demand and turn it into the refill schedule COMBEL runs.
+ * Take Videl's data demand and turn it into the bursts COMBEL runs.
  */
 void Combel_Video_SetDemand(const COMBEL_VIDEO_DEMAND *demand)
 {
-	uint32_t full, rem, longs;
-	bool starving;
+	static COMBEL_VIDEO_DEMAND last;
+	static int last_burst, last_shift;
+	static bool last_contention;
+	uint32_t longs, n, t, lead, drained;
+	int per = ConfigureParams.System.nVidelBurstCycles;
+	bool starving = false;
 
+	/* (called on every line: mostly nothing changed) */
+	if (Combel.valid && memcmp(demand, &last, sizeof(last)) == 0
+	    && last_burst == per && last_shift == nCpuFreqShift
+	    && last_contention == ConfigureParams.System.bVidelBusContention
+	    && Combel.ram_limit == STRamEnd)
+		return;
+	last = *demand;
+	last_burst = per;
+	last_shift = nCpuFreqShift;
+	last_contention = ConfigureParams.System.bVidelBusContention;
+	Combel_Serial++;
+	Combel.valid = false;
 	Combel_StRam_Contended = false;
 
-	if (!ConfigureParams.System.bVidelBusContention)
+	longs = demand->longs_per_line;
+	if (demand->line_cycles < 16 || longs == 0 || demand->display_cycles == 0
+	    || demand->lines == 0)
 		return;
-	if (demand->line_cycles < 16 || demand->longs_per_line == 0
-	    || demand->source_lines == 0 || demand->line_step == 0)
-		return;
-
-	if (ConfigureParams.System.nVidelBurstCycles < 1)
-		return;
-	Combel.refill_cycles = ConfigureParams.System.nVidelBurstCycles;
+	if (per < 1)
+		per = COMBEL_REFILL_CYCLES_DEFAULT;
 
 	/* COMBEL fronts the whole ST-RAM array, all 14 MB of it on an expanded
 	 * board -- not just the 4 MB a stock Falcon ships.  TT-RAM is the CPU's
 	 * alone and never reaches this path anyway (CE_MEMBANK_FAST32). */
 	Combel.ram_limit = STRamEnd;
-	if (Combel.ram_limit == 0)
-		return;
 
 	Combel.line_cycles = demand->line_cycles;
 	Combel.first_line = demand->first_line;
-	Combel.scan_lines = demand->source_lines * demand->line_step;
+	Combel.lines = demand->lines;
+	Combel.first = demand->fill_start;
+	lead = demand->display_start - demand->fill_start;
 
-	/* One source line's data is consumed over the pixel-output time of every
-	 * scan line it feeds, so a doubled line halves the drain rate. */
-	Combel.lines_per_group = demand->line_step;
-	Combel.group_cycles = demand->display_cycles * demand->line_step;
-	if (Combel.group_cycles == 0 || Combel.group_cycles > demand->line_cycles * demand->line_step)
-		Combel.group_cycles = demand->line_cycles * demand->line_step;
+	Combel.longs[0] = 0;
+	for (n = 0, t = 0; n < MAX_BURSTS && Combel.longs[n] < longs; n++) {
+		uint32_t got = Combel.longs[n], next = got + COMBEL_REFILL_LONGS;
 
-	longs = demand->longs_per_line;
-	full = longs / COMBEL_REFILL_LONGS;
-	rem = longs % COMBEL_REFILL_LONGS;
-	Combel.refills = full + (rem ? 1 : 0);
-	/* The trailing refill moves fewer longs.  Charged pro rata: splitting its
-	 * RAS setup out from its page-mode reads would need a second constant
-	 * that no measurement gives us. */
-	Combel.last_cycles = rem
-		? (Combel.refill_cycles * rem + COMBEL_REFILL_LONGS - 1) / COMBEL_REFILL_LONGS
-		: Combel.refill_cycles;
-
-	/* VREQ is periodic: one refill unit's worth of pixel time. */
-	Combel.period = Combel.group_cycles / Combel.refills;
-
-	/* A mode can ask for data faster than COMBEL can fetch it.  Real Videl
-	 * does not get to hold the bus for longer than the line: it runs the
-	 * refills back to back and its FIFO starves, and the display comes out
-	 * short of data.  Model the half that is about the bus -- the refills
-	 * that fit, back to back -- rather than letting an impossible mode stall
-	 * the CPU for more than the line it is drawing.  The starved display is
-	 * still drawn intact; that half is not modelled. */
-	starving = (Combel.period < Combel.refill_cycles);
-	if (starving) {
-		Combel.period = Combel.refill_cycles;
-		Combel.refills = Combel.group_cycles / Combel.refill_cycles;
-		if (Combel.refills == 0) {
-			Combel.starving = false;
-			return;
+		if (next > longs)
+			next = longs;
+		if (n > 0) {
+			/* Three clocks between the first two.  Another client
+			 * gets in there, the counter is often read then. */
+			t += Combel.clocks[n - 1] + (n == 1 ? (3 << nCpuFreqShift) >> 1 : 1);
+			/* Half the FIFO has to be drained first.  (The first
+			 * two bursts fill it, before the drain starts.) */
+			if (got > COMBEL_REFILL_LONGS) {
+				uint32_t ask = lead + (uint32_t)((uint64_t)(got - COMBEL_REFILL_LONGS)
+				                                 * demand->display_cycles / longs);
+				if (t < ask)
+					t = ask;
+			}
 		}
-		Combel.last_cycles = Combel.refill_cycles;
-	}
+		Combel.longs[n + 1] = next;
+		Combel.at[n] = t;
+		Combel.clocks[n] = Combel_BurstClocks(next - got, per);
 
-	/* The FIFO has to hold data before the first pixel is consumed, so the
-	 * first refill of a line runs during the border ahead of it.  One refill
-	 * unit of lead is the minimum the request loop can work with, and is the
-	 * only choice here that does not invent a FIFO depth: the depth Videl
-	 * really has is one of the things the die reverse-engineering would
-	 * settle. */
-	if (demand->display_start >= Combel.refill_cycles)
-		Combel.start = demand->display_start - Combel.refill_cycles;
-	else
-		Combel.start = 0;
+		/* A mode can ask for data faster than COMBEL can fetch it.  The
+		 * bursts then follow each other without a pause and the FIFO runs
+		 * dry; what does not fit before the next line's is not fetched. */
+		if (t + Combel.clocks[n] >= Combel.line_cycles) {
+			starving = true;
+			break;
+		}
+		drained = t > lead ? (uint32_t)((uint64_t)(t - lead) * longs / demand->display_cycles) : 0;
+		if (drained > got)
+			starving = true;
+	}
+	Combel.bursts = n;
+	if (n == 0)
+		return;
 
 	if (starving && !Combel.starving)
 		Log_Printf(LOG_WARN, "COMBEL: video mode outruns ST-RAM, Videl FIFO starves: "
-			   "%u longs wanted per source line, %u refills fit.  The display is "
+			   "%u longs wanted per line, %u fetched.  The display is "
 			   "still drawn intact.\n",
-			   longs, Combel.refills);
+			   longs, Combel.longs[n]);
 	Combel.starving = starving;
 
-	/* The refills span the display window, which sits inside the line, so
-	 * the bound is the group of scan lines -- not the window itself, which
-	 * would throw the line phase away. */
-	if (Combel.start + Combel.refills * Combel.period
-	    > Combel.line_cycles * Combel.lines_per_group)
-		Combel.start = 0;
+	Combel.valid = true;
+	Combel_StRam_Contended = ConfigureParams.System.bVidelBusContention
+		&& ConfigureParams.System.nVidelBurstCycles > 0 && Combel.ram_limit != 0;
 
-	Combel_StRam_Contended = true;
+	LOG_TRACE(TRACE_VIDEL, "COMBEL: %u bursts for %u longs from %+d, the third at %+d, the last at %+d, "
+		  "%u-cycle line, lines %u..%u\n",
+		  n, longs, Combel.first, Combel.first + (int)Combel.at[n > 2 ? 2 : n - 1],
+		  Combel.first + (int)Combel.at[n - 1], Combel.line_cycles, Combel.first_line,
+		  Combel.first_line + Combel.lines);
+}
 
-	LOG_TRACE(TRACE_VIDEL, "COMBEL: %u refills/line of %u longs, VREQ every %u cycles "
-		  "from +%u, %u-cycle line, lines %u..%u step %u\n",
-		  Combel.refills, longs, Combel.period, Combel.start,
-		  Combel.line_cycles, Combel.first_line,
-		  Combel.first_line + Combel.scan_lines, demand->line_step);
+
+/* 'cycle' from the first burst of the frame; negative: before it, or no frame */
+static int64_t Combel_Position(uint64_t cycle)
+{
+	int64_t rel = (int64_t)(cycle - VBL_ClockCounter);
+
+	if (rel < 0 || rel > 0x40000000)		/* no usable frame anchor */
+		return -1;
+	return rel - (int64_t)Combel.first_line * Combel.line_cycles - Combel.first;
 }
 
 
 /**
  * Cycles a 68030 ST-RAM access starting at 'cycle' has to wait for COMBEL to
- * finish the Videl refill it is running.  'cycle' is an absolute
+ * finish the Videl burst it is running.  'cycle' is an absolute
  * CyclesGlobalClockCounter value at the emulated CPU clock, 'addr' the
  * physical address.  Accesses that the caches absorb, and accesses to TT-RAM
  * or I/O, never get here.
  */
 int Combel_StRam_Stall(uint64_t cycle, uint32_t addr)
 {
-	uint32_t rel, line, pos, d, n, start, cost;
-	uint64_t since_vbl;
+	int64_t rel;
+	uint32_t d, n;
 
 	Combel.stall_calls++;
 	if (addr >= Combel.ram_limit)
 		return 0;
 
-	if (cycle <= VBL_ClockCounter)
+	rel = Combel_Position(cycle);
+	if (rel < 0 || rel / Combel.line_cycles >= Combel.lines)
 		return 0;
-	since_vbl = cycle - VBL_ClockCounter;
-	if (since_vbl > 0x40000000)			/* no usable frame anchor */
-		return 0;
-	rel = (uint32_t)since_vbl;
+	d = rel % Combel.line_cycles;
 
-	line = rel / Combel.line_cycles;
-	if (line < Combel.first_line)
-		return 0;
-	line -= Combel.first_line;
-	if (line >= Combel.scan_lines)
-		return 0;
+	for (n = 0; n < Combel.bursts && d >= Combel.at[n]; n++) {
+		uint32_t end = Combel.at[n] + Combel.clocks[n];
 
-	/* Position inside the group of scan lines that one source line feeds:
-	 * with line doubling the refills for a source line are spread over both
-	 * of the scan lines it is shown on. */
-	pos = rel - (line + Combel.first_line) * Combel.line_cycles;
-	if (Combel.lines_per_group > 1)
-		pos += (line % Combel.lines_per_group) * Combel.line_cycles;
-
-	if (pos < Combel.start)
-		return 0;
-	d = pos - Combel.start;
-
-	n = d / Combel.period;
-	if (n >= Combel.refills)
-		return 0;
-
-	start = n * Combel.period;
-	cost = (n == Combel.refills - 1) ? Combel.last_cycles : Combel.refill_cycles;
-	if (d < start + cost) {
-		Combel.stalls++;
-		Combel.stall_cycles += start + cost - d;
-		return (int)(start + cost - d);
+		if (d < end) {
+			Combel.stalls++;
+			Combel.stall_cycles += end - d;
+			return (int)(end - d);
+		}
 	}
 
 	return 0;
 }
 
 
+/**
+ * Where a line's first burst comes, from the line's start; 'none' if there
+ * is no schedule.
+ */
+int Combel_Video_FirstBurst(int none)
+{
+	return Combel.valid ? Combel.first : none;
+}
+
+
+/* The counter when 'longs' of a line are fetched: it is on to the next one, in
+ * steps of eight bytes, and stops at the line's end. */
+static uint32_t Combel_Counter(uint32_t longs)
+{
+	uint32_t c = (4 * longs + 4 + 7) & ~7u, end = 4 * Combel.longs[Combel.bursts];
+
+	return c < end ? c : end;
+}
+
+/**
+ * Where in the line COMBEL's video counter stands 'clocks' after the line's
+ * first burst began, in bytes.  *busy: a burst is running (the counter shows two
+ * bytes more when none is, or none has got to its data yet).  *done: that was the
+ * last one.
+ */
+uint32_t Combel_Video_Fetched(uint32_t clocks, bool *busy, bool *done)
+{
+	uint32_t n, in, longs, setup;
+
+	*busy = false;
+	*done = true;
+	if (!Combel.valid)
+		return 0;
+
+	for (n = 0; n < Combel.bursts && clocks >= Combel.at[n] + Combel.clocks[n]; n++)
+		;
+	if (n == Combel.bursts)
+		return 4 * Combel.longs[n];
+	*done = false;
+	if (clocks < Combel.at[n])
+		return Combel_Counter(Combel.longs[n]);
+
+	/* In a burst: the row's setup, then a long word a clock at 16 MHz */
+	longs = Combel.longs[n + 1] - Combel.longs[n];
+	in = ((clocks - Combel.at[n]) << 1) >> nCpuFreqShift;
+	setup = (Combel.clocks[n] << 1) >> nCpuFreqShift;
+	setup = setup > longs ? setup - longs : 0;
+	*busy = n > 0 || in < 3 || in >= setup;
+	if (n == 0 && in < 3)
+		return 0;
+	in = in > setup ? in - setup : 0;
+	return Combel_Counter(Combel.longs[n] + (in < longs ? in : longs));
+}
+
+
+uint64_t Combel_NextRefill(uint64_t from, int *clocks)
+{
+	int64_t pos;
+	uint32_t line = 0, n = 0;
+
+	if (!Combel_StRam_Contended || (from > VBL_ClockCounter && from - VBL_ClockCounter > 0x40000000))
+		return UINT64_MAX;
+
+	pos = from > VBL_ClockCounter ? Combel_Position(from) : -1;
+	if (pos > 0) {
+		uint32_t d;
+
+		if (pos / Combel.line_cycles >= Combel.lines)
+			return UINT64_MAX;
+		line = pos / Combel.line_cycles;
+		d = pos % Combel.line_cycles;
+		while (n < Combel.bursts && Combel.at[n] < d)
+			n++;
+		if (n == Combel.bursts) {
+			line++;
+			n = 0;
+		}
+	}
+	if (line >= Combel.lines)
+		return UINT64_MAX;
+
+	*clocks = Combel.clocks[n];
+	return VBL_ClockCounter + (int64_t)Combel.first_line * Combel.line_cycles + Combel.first
+	       + (uint64_t)line * Combel.line_cycles + Combel.at[n];
+}
+
+
 void Combel_Info(FILE *fp, uint32_t dummy)
 {
-	uint32_t per_line;
+	uint32_t n, held = 0;
 
 	fprintf(fp, "ST-RAM contention : %s\n", Combel_StRam_Contended ? "on" : "off");
-	fprintf(fp, "Client priority   : video > DMA > refresh > blitter"
-		    " (only video modelled)\n");
-	if (!Combel_StRam_Contended)
+	fprintf(fp, "Client priority   : video > DMA > refresh > blitter\n");
+	if (!Combel.valid)
 		return;
 
-	per_line = (Combel.refills - 1) * Combel.refill_cycles + Combel.last_cycles;
-
-	fprintf(fp, "Videl scan line   : %u cycles, source read on lines %u..%u\n",
-		Combel.line_cycles, Combel.first_line,
-		Combel.first_line + Combel.scan_lines);
-	fprintf(fp, "VREQ              : %u per source line, every %u cycles from +%u\n",
-		Combel.refills, Combel.period, Combel.start);
-	fprintf(fp, "Refill            : %u longs in %u cycles (last one %u)\n",
-		COMBEL_REFILL_LONGS, Combel.refill_cycles, Combel.last_cycles);
-	fprintf(fp, "ST-RAM held       : %u cycles per source line, %.1f%% of the frame\n",
-		per_line,
-		100.0 * per_line * (Combel.scan_lines / Combel.lines_per_group)
-		/ (double)(Combel.line_cycles * (Combel.first_line + Combel.scan_lines)));
+	fprintf(fp, "Videl scan line   : %u cycles, %u lines read from line %u on\n",
+		Combel.line_cycles, Combel.lines, Combel.first_line);
+	fprintf(fp, "Bursts            :");
+	for (n = 0; n < Combel.bursts; n++) {
+		fprintf(fp, " %+d:%u/%u", Combel.first + (int)Combel.at[n],
+			Combel.longs[n + 1] - Combel.longs[n], Combel.clocks[n]);
+		held += Combel.clocks[n];
+	}
+	fprintf(fp, "\n                    (cycle in the line:longs/cycles)\n");
+	fprintf(fp, "ST-RAM held       : %u cycles per line\n", held);
 	fprintf(fp, "Charged so far    : %llu accesses stalled, %llu cycles\n",
 		(unsigned long long)Combel.stalls,
 		(unsigned long long)Combel.stall_cycles);
 	if (Combel.starving)
-		fprintf(fp, "FIFO              : STARVING (VREQ period below refill time)\n");
+		fprintf(fp, "FIFO              : STARVING (the bursts cannot keep up with the pixels)\n");
 }

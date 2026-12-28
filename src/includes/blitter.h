@@ -107,7 +107,7 @@ extern void Blitter_CPU030_BusAccess ( void );
 extern int  Blitter_CPU030_InstrEnd ( int cycles );
 extern bool Blitter_CPU030_HoldInt ( void );
 extern int  Blitter_CPU030_CountBus;
-extern void Blitter_CPU030_BusCount ( void );
+extern void Blitter_CPU030_BusCount ( int cycles );
 
 
 #endif /* BLITTER_H */

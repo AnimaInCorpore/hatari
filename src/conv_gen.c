@@ -67,7 +67,7 @@ static struct
  * Lines without an entry inherit the palette of the previous line, which is
  * the common case (one palette per frame or a few horizontal bands).
  */
-#define CONVGEN_TT_MAX_LINES	480	/* TT low res is 320x480 */
+#define CONVGEN_TT_MAX_LINES	640	/* TT low res is 320x480, a Falcon's frame on VGA has 525 lines */
 #define CONVGEN_TT_COLORS	256
 
 static uint32_t *TTLinePalette;		/* [height][CONVGEN_TT_COLORS] */

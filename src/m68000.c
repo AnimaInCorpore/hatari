@@ -94,6 +94,8 @@ const char M68000_fileid[] = "Hatari m68000.c";
 #include "cart.h"
 #include "cpu/cpummu.h"
 #include "cpu/cpummu030.h"
+#include "newcpu.h"
+#include "cpu030_timing.h"
 #include "scc.h"
 #include "scu_vme.h"
 #include "blitter.h"
@@ -790,6 +792,8 @@ void	M68000_Update_intlev ( void )
  */
 void M68000_WaitState(int WaitCycles)
 {
+	if ( cpu030t_in_access )
+		return;						/* the 68030's bus model has the access's whole length */
 	if ( CpuRunCycleExact )
 		currcycle += ( WaitCycles * CYCLE_UNIT / 2 );	/* Add wait states immediately to the CE cycles counter */
 	else

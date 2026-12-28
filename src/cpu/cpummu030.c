@@ -1055,7 +1055,10 @@ static void mmu030_atc_handle_history_bit(int entry_num) {
 
 static void desc_put_long(uaecptr addr, uae_u32 v)
 {
+	if (cpu030t_enabled)
+		cpu030t_walk(0);
 	x_phys_put_long(addr, v);
+	cpu030t_walk_end();
 }
 /* The table search's own clocks per descriptor fetched, on top of the
  * bus read: a 4-level walk costs 70.5 cycles on a Falcon (f030probe
@@ -1066,19 +1069,26 @@ int mmu030_pflush_clocks;
 int mmu030_faultb_clocks;	/* extra clocks of a long (format $B) bus-fault frame, fitted */
 static void desc_walk_cost(void)
 {
-	if (mmu030_walk_clocks)
+	if (cpu030t_enabled)
+		cpu030t_walk(mmu030_walk_clocks);
+	else if (mmu030_walk_clocks)
 		x_do_cycles(mmu030_walk_clocks * cpucycleunit);
 }
 static uae_u32 desc_get_long(uaecptr addr)
 {
+	uae_u32 v;
+
 	desc_walk_cost();
-	return x_phys_get_long(addr);
+	v = x_phys_get_long(addr);
+	cpu030t_walk_end();
+	return v;
 }
 static void desc_get_quad(uaecptr addr, uae_u32 *descr)
 {
 	desc_walk_cost();
 	descr[0] = x_phys_get_long(addr);
 	descr[1] = x_phys_get_long(addr + 4);
+	cpu030t_walk_end();
 }
 
 
@@ -2810,7 +2820,7 @@ void mmu030_set_funcs(void)
 		const char *env = getenv("HATARI_F030_MMU");
 		mmu030_walk_clocks = 10;
 		mmu030_pflush_clocks = 14;
-		mmu030_faultb_clocks = 166;
+		mmu030_faultb_clocks = 19;
 		if (env)
 			sscanf(env, "%d,%d,%d", &mmu030_walk_clocks, &mmu030_pflush_clocks, &mmu030_faultb_clocks);
 	}
