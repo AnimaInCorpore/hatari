@@ -448,7 +448,7 @@ static struct {
 	uaecptr from;			/* where the core's last fetch went on the bus */
 	bool cachable;
 	evt_t ask;			/* when the next instruction's third word is asked for */
-} pipe;
+} ipipe;
 static struct { uae_u32 tag; uae_u8 valid; } itags[16];
 
 /* An exception being processed. */
@@ -473,12 +473,12 @@ static void shift(evt_t d)
 	in.start += d; in.ea_end += d; in.cur += d; in.op_end += d; in.last += d;
 	in.need += d; in.need_all += d;
 	ex.start += d; fill.end += d;
-	for (i = 0; i < pipe.pending; i++)
-		pipe.pend[i].ask += d;
-	pipe.ask += d;
+	for (i = 0; i < ipipe.pending; i++)
+		ipipe.pend[i].ask += d;
+	ipipe.ask += d;
 	for (i = 0; i < 4; i++)
-		pipe.ready[i].at += d;
-	pipe.last_ready += d;
+		ipipe.ready[i].at += d;
+	ipipe.last_ready += d;
 }
 
 /* ---- ST-RAM: refresh, Videl and DMA sound ---- */
@@ -763,7 +763,7 @@ static void bus_run(int kind, uaecptr addr, int size, evt_t ask, bool part, int 
 	bus.ram = d == &dev_stram;
 	if (trace_on && trace_opcode == 0x20000 && trace_left > 0)
 		fprintf(stderr, "cpu030t   %s %08x.%d %lld..%lld\n", kind == B_FETCH ? "fetch" : kind == B_READ ? "read" : "write",
-			kind == B_FETCH ? pipe.pend[0].addr : addr, size, (long long)o->start, (long long)o->end);
+			kind == B_FETCH ? ipipe.pend[0].addr : addr, size, (long long)o->start, (long long)o->end);
 }
 
 uae_u64 cpu030t_bus_free(void)
@@ -862,7 +862,7 @@ static void itag_fill(uaecptr addr)
 	int i = (addr >> 4) & 15;
 	uae_u32 tag = (addr & ~0xffu) | regs.s;
 
-	if ((regs.cacr & 3) != 1 || !pipe.cachable)
+	if ((regs.cacr & 3) != 1 || !ipipe.cachable)
 		return;
 	if (itags[i].tag != tag)
 		itags[i].valid = 0;
@@ -881,20 +881,20 @@ void cpu030t_icache_flush(int entry)
 /* The fetch that waited longest goes on the bus. */
 static void pipe_fetch(void)
 {
-	uaecptr addr = pipe.pend[0].addr;
-	bool fast = device(pipe.from) == &dev_fast;
+	uaecptr addr = ipipe.pend[0].addr;
+	bool fast = device(ipipe.from) == &dev_fast;
 	struct busop o;
 	int i;
 
 	/* (the address only selects the device: the MMU may have moved it) */
-	bus_run(B_FETCH, pipe.from & ~3, 4, pipe.pend[0].ask, false, 0, &o);
-	pipe.pending--;
-	memmove(&pipe.pend[0], &pipe.pend[1], pipe.pending * sizeof pipe.pend[0]);
-	i = pipe.nready++ & 3;
-	pipe.ready[i].addr = addr;
-	pipe.ready[i].at = o.end;
-	pipe.last_ready = o.end;
-	if (fast && (regs.cacr & 0x13) == 0x11 && pipe.cachable && !itags[(addr >> 4) & 15].valid) {
+	bus_run(B_FETCH, ipipe.from & ~3, 4, ipipe.pend[0].ask, false, 0, &o);
+	ipipe.pending--;
+	memmove(&ipipe.pend[0], &ipipe.pend[1], ipipe.pending * sizeof ipipe.pend[0]);
+	i = ipipe.nready++ & 3;
+	ipipe.ready[i].addr = addr;
+	ipipe.ready[i].at = o.end;
+	ipipe.last_ready = o.end;
+	if (fast && (regs.cacr & 0x13) == 0x11 && ipipe.cachable && !itags[(addr >> 4) & 15].valid) {
 		for (i = 0; i < 4; i++)
 			itag_fill((addr & ~15) + i * 4);
 		bus.free += 3 * (CPU020_MEM_CYCLE - 1);
@@ -905,7 +905,7 @@ static void pipe_fetch(void)
 /* The fetches asked for before that clock go before a data access. */
 static void pipe_before(evt_t ask)
 {
-	while (pipe.pending && pipe.pend[0].ask < ask)
+	while (ipipe.pending && ipipe.pend[0].ask < ask)
 		pipe_fetch();
 }
 
@@ -914,14 +914,14 @@ static void pipe_want(uaecptr pc, int bytes, evt_t ask)
 {
 	uaecptr a = pc & ~3, last = (pc + bytes - 2) & ~3;
 
-	if ((uae_s32)(pipe.high + 4 - a) > 0)
-		a = pipe.high + 4;
+	if ((uae_s32)(ipipe.high + 4 - a) > 0)
+		a = ipipe.high + 4;
 	for (; (uae_s32)(last - a) >= 0; a += 4) {
-		if (!itag_hit(a) && pipe.pending < PIPE_PENDING) {
-			pipe.pend[pipe.pending].addr = a;
-			pipe.pend[pipe.pending++].ask = ask;
+		if (!itag_hit(a) && ipipe.pending < PIPE_PENDING) {
+			ipipe.pend[ipipe.pending].addr = a;
+			ipipe.pend[ipipe.pending++].ask = ask;
 		}
-		pipe.high = a;
+		ipipe.high = a;
 	}
 }
 
@@ -931,31 +931,31 @@ static evt_t pipe_need(uaecptr addr)
 	int i;
 
 	addr &= ~3;
-	for (i = 0; i < pipe.pending; i++) {
-		if (pipe.pend[i].addr == addr) {
+	for (i = 0; i < ipipe.pending; i++) {
+		if (ipipe.pend[i].addr == addr) {
 			while (i-- >= 0)
 				pipe_fetch();
 			break;
 		}
 	}
 	for (i = 0; i < 4; i++)
-		if (pipe.ready[i].addr == addr)
-			return pipe.ready[i].at;
+		if (ipipe.ready[i].addr == addr)
+			return ipipe.ready[i].at;
 	return 0;
 }
 
 /* The next instruction is elsewhere, known at t. */
 static void pipe_branch(uaecptr pc, evt_t t)
 {
-	while (pipe.pending && later(pipe.pend[0].ask, bus.free + bus_gap(device(pipe.from), B_FETCH)) < t)
+	while (ipipe.pending && later(ipipe.pend[0].ask, bus.free + bus_gap(device(ipipe.from), B_FETCH)) < t)
 		pipe_fetch();
-	pipe.pending = 0;
-	memset(pipe.ready, 0xff, sizeof pipe.ready);
-	pipe.high = (pc & ~3) - 4;
-	pipe.last_ready = 0;
+	ipipe.pending = 0;
+	memset(ipipe.ready, 0xff, sizeof ipipe.ready);
+	ipipe.high = (pc & ~3) - 4;
+	ipipe.last_ready = 0;
 	pipe_want(pc, 4, t);
-	pipe.ask = t;		/* its third word: cpu030t_instruction_begin() */
-	pipe.target = pc;
+	ipipe.ask = t;		/* its third word: cpu030t_instruction_begin() */
+	ipipe.target = pc;
 }
 
 /* ---- the execution unit ---- */
@@ -1224,8 +1224,8 @@ void cpu030t_write(uaecptr addr, int size, uae_u32 v)
  * by the pipe above. */
 uae_u32 cpu030t_fetch(uaecptr addr, int size)
 {
-	pipe.from = addr;
-	pipe.cachable = currprefs.mmu_model ? (mmu030_cache_state & CACHE_ENABLE_INS) != 0
+	ipipe.from = addr;
+	ipipe.cachable = currprefs.mmu_model ? (mmu030_cache_state & CACHE_ENABLE_INS) != 0
 		: (ce_cachable[addr >> 16] & CACHE_ENABLE_INS) != 0;
 	return size == 4 ? get_longi(addr) : get_wordi(addr);
 }
@@ -1298,8 +1298,8 @@ static void reset_to(evt_t t)
 	if (bus.free > t)
 		bus.free = t;
 	pipe_branch(m68k_getpc(), t);
-	pipe.next = m68k_getpc();
-	pipe.ask = t;
+	ipipe.next = m68k_getpc();
+	ipipe.ask = t;
 }
 
 void cpu030t_instruction_begin(uae_u16 opcode, uaecptr pc, int length)
@@ -1325,7 +1325,7 @@ void cpu030t_instruction_begin(uae_u16 opcode, uaecptr pc, int length)
 	}
 	if (length < 2)
 		length = 2;
-	if (pc != pipe.next)
+	if (pc != ipipe.next)
 		pipe_branch(pc, exec.free);
 	/* A Bcc of one word asks for the word behind it only, and so does an RTS
 	 * that was jumped to (behind other code its third word is on its way
@@ -1333,13 +1333,13 @@ void cpu030t_instruction_begin(uae_u16 opcode, uaecptr pc, int length)
 	 * word the cache has, it comes to ask for the next one before it is
 	 * decided.  (FALCREF's DSP loops, where such a fetch throws a line of
 	 * the loop out of the cache, and its "RTS at" rows) */
-	if (length != 2 || (t->kind != K_BCC && (t->kind != K_RTS || pc != pipe.target)))
-		pipe_want(pc, 6, pipe.ask);
+	if (length != 2 || (t->kind != K_BCC && (t->kind != K_RTS || pc != ipipe.target)))
+		pipe_want(pc, 6, ipipe.ask);
 	else if (t->kind == K_BCC && (pc & 2) && itag_hit(pc + 2))
-		pipe_want(pc, 8, pipe.ask);
+		pipe_want(pc, 8, ipipe.ask);
 	else
-		pipe_want(pc, 4, pipe.ask);
-	pipe.target = 1;
+		pipe_want(pc, 4, ipipe.ask);
+	ipipe.target = 1;
 
 	walk.on = false;
 	walk.extra = 0;
@@ -1348,7 +1348,7 @@ void cpu030t_instruction_begin(uae_u16 opcode, uaecptr pc, int length)
 	cpu030t_in_access = false;
 
 	in.need = in.need_all = 0;
-	if (pipe.pending || pipe.last_ready + 3 > exec.free || length > 6) {
+	if (ipipe.pending || ipipe.last_ready + 3 > exec.free || length > 6) {
 		uaecptr a;
 
 		if (length > 6)
@@ -1430,8 +1430,8 @@ void cpu030t_instruction_end(uae_u16 opcode, uaecptr pc)
 		exec.free = clock_now();
 		exec.end = (opcode & 0xffc0) == 0xf000 ? later(exec.end, exec.free) : exec.free;
 		if (next - pc >= 2 && next - pc <= 22) {
-			pipe.ask = exec.free - 3;
-			pipe.next = next;
+			ipipe.ask = exec.free - 3;
+			ipipe.next = next;
 		} else {
 			reset_to(exec.free);
 		}
@@ -1478,10 +1478,10 @@ void cpu030t_instruction_end(uae_u16 opcode, uaecptr pc)
 	if (taken)
 		pipe_branch(next, t->kind == K_BCC && in.length == 2 ? exec.free - 3 : exec.free);
 	else if (t->kind == K_BCC || t->kind == K_DBCC)
-		pipe.ask = exec.free + (in.length > 2 ? 3 : 2);
+		ipipe.ask = exec.free + (in.length > 2 ? 3 : 2);
 	else
-		pipe.ask = exec.free - 3;
-	pipe.next = next;
+		ipipe.ask = exec.free - 3;
+	ipipe.next = next;
 	clock_set(exec.free);
 
 	if (trace_on && trace_left > 0 && (opcode == trace_opcode || trace_opcode == 0x20000) && (trace_run || pc < 0x00e00000)) {
@@ -1634,10 +1634,10 @@ void cpu030t_init(void)
 	if (!trace_on)
 		trace_opcode = -1;
 	memset(itags, 0, sizeof itags);
-	memset(&pipe, 0, sizeof pipe);
+	memset(&ipipe, 0, sizeof ipipe);
 	memset(dtags, 0xff, sizeof dtags);
-	pipe.cachable = true;
-	pipe.next = 1;				/* (no instruction is there) */
+	ipipe.cachable = true;
+	ipipe.next = 1;				/* (no instruction is there) */
 	ram.busy = 0;
 	exec.free = -2000000;			/* the first instruction sets the clocks */
 	cpu030t_enabled = true;
