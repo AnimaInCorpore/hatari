@@ -141,6 +141,7 @@ const char crossbar_fileid[] = "Hatari Crossbar.c";
 #include "dsp.h"
 #include "clocks_timings.h"
 #include "video.h"
+#include "../cpu/cpu030_timing.h"
 
 
 
@@ -1374,23 +1375,19 @@ static int Crossbar_DetectSampleRate(uint16_t clock)
 }
 
 /**
- * The bytes per second DMA sound playback and record move through ST-RAM
- * (0 when both are idle): the 68030 bus model charges its accesses for them
- * (cpu030_timing.c; f030probe section 8, 2026-11-24).
+ * The bytes per second DMA sound playback moves through ST-RAM (0 when it is
+ * idle): the 68030 bus model charges its accesses for them (cpu030_timing.c;
+ * f030probe section 8, 2026-11-24).  Playback in handshake with the DSP and
+ * recording have no rate of their own: cpu030t_dma_moved() counts their words.
  */
 uint32_t Crossbar_DmaByteRate(void)
 {
 	uint32_t rate = 0;
 	int clock = crossbar.dmaPlay_freq == CROSSBAR_FREQ_32MHZ ? 32 : 25;
 
-	if (!dmaPlay.isRunning && !dmaRecord.isRunning)
-		return 0;
-	if (dmaPlay.isRunning)
-		rate += Crossbar_DetectSampleRate(clock) * crossbar.playTracks
-		        * (crossbar.isStereo ? 2 : 1) * (crossbar.is16Bits ? 2 : 1);
-	if (dmaRecord.isRunning)
-		rate += Crossbar_DetectSampleRate(clock) * crossbar.recordTracks
-		        * (crossbar.isStereo ? 2 : 1) * (crossbar.is16Bits ? 2 : 1);
+	if (dmaPlay.isRunning && !(dmaPlay.isConnectedToDspInHandShakeMode == 1 && dmaPlay.handshakeMode_masterClk == 1))
+		rate = Crossbar_DetectSampleRate(clock) * crossbar.playTracks
+		       * (crossbar.isStereo ? 2 : 1) * (crossbar.is16Bits ? 2 : 1);
 	return rate;
 }
 
@@ -1690,6 +1687,7 @@ static void Crossbar_Process_DMAPlay_Transfer(void)
 			return;
 
 		dmaPlay.frameCounter += increment_frame;
+		cpu030t_dma_moved(1, increment_frame);
 
 		/* Special undocumented transfer mode :
 		   When DMA Play --> DSP Receive is in HandShake mode at 32 Mhz,
@@ -1826,6 +1824,7 @@ void Crossbar_SendDataToDmaRecord(int16_t value)
 		STMemory_DMA_WriteByte(nFramePos, value);
 		dmaRecord.frameCounter ++;
 	}
+	cpu030t_dma_moved(0, crossbar.is16Bits || crossbar.isStereo ? 2 : 1);
 
 	/* Check if end-of-frame has been reached and raise interrupts if needed. */
 	if (dmaRecord.frameStartAddr + dmaRecord.frameCounter >= dmaRecord.frameEndAddr)

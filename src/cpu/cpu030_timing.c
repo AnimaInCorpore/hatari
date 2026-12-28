@@ -485,11 +485,15 @@ static void shift(evt_t d)
 
 /* Clocks at 16 MHz.  A refresh every 192 (12 us) that takes 6, as a logic
  * analyzer shows it on a Falcon's bus; the Videl's bursts, COMBEL's schedule
- * and length; 14 a long word of DMA sound, fitted to f030probe's section 8.
+ * and length; 11 a long word of DMA sound, fitted to f030probe's section 8
+ * (one track played, 98 and 197 KB/s; more tracks and recording are not
+ * measured and are charged at the same price).  Playback runs at its sample
+ * rate; what the crossbar records, or plays in handshake with the DSP, is
+ * charged as it moves: the DSP decides when a word goes.
  * Each asks for the ST-RAM at its time, is served before the CPU, and costs
  * the CPU nothing if no access is waiting.
  * HATARI_F030_STEAL=refresh,sound,period refits. */
-static int steal_refresh = 6, steal_sound = 14, refresh_period = 192;
+static int steal_refresh = 6, steal_sound = 11, refresh_period = 192;
 
 static struct {
 	evt_t busy;		/* the last access or theft ends */
@@ -505,6 +509,14 @@ static struct {
 
 #define NEVER	((evt_t)1 << 60)
 
+/* Long words the DMA moved without a rate, waiting for their turn */
+#define MOVED	1024
+static struct {
+	evt_t at[MOVED];
+	unsigned int head, tail;
+	int bytes[2];
+} moved;
+
 static inline int slow_clocks(int c)	/* 16 MHz clocks at the CPU's speed */
 {
 	if (nCpuFreqShift == 0) {
@@ -519,6 +531,22 @@ static void ram_plan(void)
 	ram.next = ram.refresh < ram.refill ? ram.refresh : ram.refill;
 	if (ram.sound < ram.next)
 		ram.next = ram.sound;
+	if (moved.head != moved.tail && moved.at[moved.tail % MOVED] < ram.next)
+		ram.next = moved.at[moved.tail % MOVED];
+}
+
+void cpu030t_dma_moved(int channel, int bytes)
+{
+	if (!cpu030t_enabled || !steal_sound)
+		return;
+	moved.bytes[channel] += bytes;
+	if (moved.bytes[channel] < 4)
+		return;
+	moved.bytes[channel] -= 4;
+	if (moved.head - moved.tail == MOVED)	/* the bus has been idle for long */
+		moved.tail++;
+	moved.at[moved.head++ % MOVED] = CyclesGlobalClockCounter;
+	ram_plan();
 }
 
 static void ram_next_refill(evt_t from)
@@ -550,6 +578,7 @@ static void ram_resync(evt_t t)
 	if (ram.busy > t || ram.busy < t - 1000)
 		ram.busy = t;
 	ram.refresh = t - t % period;
+	moved.tail = moved.head;
 	ram_next_refill(t - 40);
 	ram_next_sound(t);
 	ram_plan();
@@ -568,6 +597,9 @@ static void ram_serve(void)
 	} else if (at == ram.sound) {
 		clocks = slow_clocks(steal_sound);
 		ram_next_sound(at);
+	} else if (moved.head != moved.tail && at == moved.at[moved.tail % MOVED]) {
+		clocks = slow_clocks(steal_sound);
+		moved.tail++;
 	} else {
 		clocks = slow_clocks(steal_refresh);
 		ram.refresh += nCpuFreqShift == 0 ? refresh_period / 2 : refresh_period << (nCpuFreqShift - 1);

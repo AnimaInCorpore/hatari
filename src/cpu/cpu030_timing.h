@@ -61,6 +61,8 @@ void cpu030t_walk_end(void);
 int cpu030t_ds_age(void);
 /* ... and for the Blitter, which shares the ST-RAM with refresh, Videl and DMA sound */
 extern int cpu030t_blitter_wait(uae_u64 at, int clocks);
+/* the sound DMA has just moved bytes that no fixed rate gives (channel 0 record, 1 play in handshake) */
+extern void cpu030t_dma_moved(int channel, int bytes);
 /* the clock at which the CPU's last bus operation is over */
 extern uae_u64 cpu030t_bus_free(void);
 
