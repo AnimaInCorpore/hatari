@@ -288,6 +288,9 @@ int VIDEL_GetVblDelay(int vbl)
 /**
  * The display lines of this frame in Hatari's HBL grid: the first one's HBL
  * and their number.  false: not handled per line, or no display.
+ * The VBL comes at VFC = VSS + 1 (Videl_ReadBeam()), so VDB is VFT - VSS + VDB
+ * half lines behind it: with VSS 619, VDB 70 on RGB, Timer B's 33rd line ends at
+ * VFC 135 or 136 on real Falcons (measured by EvilFranky).
  */
 static bool Videl_RasterGeometry(int *first, int *lines)
 {
@@ -303,7 +306,7 @@ static bool Videl_RasterGeometry(int *first, int *lines)
 		return false;
 
 	scans = (vde - vdb) >> 1;
-	f = vdb + (vss <= vft ? vft + 1 - vss : 0) + Videl_RasterMidLine(nVBLs);
+	f = vdb + (vss <= vft ? vft - vss : 0) + Videl_RasterMidLine(nVBLs);
 	f = (f + 1) >> 1;
 	if (f < 1)
 		f = 1;
